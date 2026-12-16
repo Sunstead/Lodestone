@@ -157,7 +157,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     // Required on cookie-authenticated changes (cross-site request guard).
     'x-lodestone-request': '1',
   };
-  if (!(init?.body instanceof FormData)) headers['content-type'] = 'application/json';
+  // Forms and files carry their own content type.
+  if (!(init?.body instanceof FormData) && !(init?.body instanceof Blob)) headers['content-type'] = 'application/json';
   const response = await fetch(`${BASE}${path}`, { ...init, headers });
   if (response.status === 401) {
     // The session ended: sign in again and come back.
@@ -312,6 +313,22 @@ export const deleteInstance = (id: string): Promise<void> =>
   live() ? request(`/instances/${id}`, del) : local(() => demo.deleteInstance(id));
 
 /** Rebinds an instance to another world, restarting it if it was running. */
+/** Replaces the server's banner with an uploaded PNG, JPEG or WebP (up to 5 MB). */
+export const uploadInstanceBanner = (id: string, file: File): Promise<Instance> =>
+  live()
+    ? request(`/instances/${id}/banner`, { method: 'PUT', body: file })
+    : file.arrayBuffer().then((buffer) => local(() => demo.setInstanceBanner(id, new Uint8Array(buffer))));
+/** Goes back to the generated banner. */
+export const removeInstanceBanner = (id: string): Promise<Instance> =>
+  live() ? request(`/instances/${id}/banner`, del) : local(() => demo.removeInstanceBanner(id));
+/** Where the browser loads a server's uploaded banner, or null when it has none. */
+export function instanceBannerUrl(instance: Instance): string | null {
+  if (instance.bannerVersion == null) return null;
+  return live() ? `${BASE}/instances/${instance.id}/banner?v=${instance.bannerVersion}` : demo.instanceBannerUrl(instance.id);
+}
+/** Puts the caller's servers in this order (top first); returns the new list. */
+export const reorderInstances = (ids: string[]): Promise<Instance[]> =>
+  live() ? request('/instances/order', { method: 'PUT', body: JSON.stringify({ ids }) }) : local(() => demo.reorderInstances(ids));
 export const switchInstanceWorld = (id: string, worldId: string): Promise<Instance> =>
   live() ? request(`/instances/${id}/world`, post({ worldId })) : local(() => demo.switchInstanceWorld(id, worldId));
 
@@ -345,11 +362,18 @@ export function subscribeConsole(
   handlers: {
     onLine: (line: ConsoleLine) => void;
     onStatus?: (status: InstanceStatus) => void;
+    onOpen?: () => void;
     onError?: (error: Event) => void;
   },
+  /** Replay lines with a greater `seq` first; omitted, the last 500. */
+  after?: number,
 ): () => void {
   if (live()) {
-    const source = new EventSource(`${BASE}/instances/${id}/console/stream`);
+    // On its own reconnects EventSource sends Last-Event-ID, which the
+    // backend treats like `after`, so nothing is lost in between.
+    const query = after == null ? '' : `?after=${after}`;
+    const source = new EventSource(`${BASE}/instances/${id}/console/stream${query}`);
+    source.onopen = () => handlers.onOpen?.();
     source.addEventListener('console', (event) => {
       try {
         handlers.onLine(JSON.parse((event as MessageEvent).data) as ConsoleLine);
@@ -370,7 +394,8 @@ export function subscribeConsole(
     return () => source.close();
   }
 
-  const unlisten = demo.subscribeConsole(id, handlers.onLine);
+  const unlisten = demo.subscribeConsole(id, handlers.onLine, after);
+  queueMicrotask(() => handlers.onOpen?.());
   const ticker = setInterval(async () => {
     handlers.onStatus?.(await statusFallback(id));
   }, 3000);

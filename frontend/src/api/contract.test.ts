@@ -118,6 +118,91 @@ describe.each(targets)('contract: $name', ({ mode, base }) => {
     expect((await api.getProfile(instance.profileId)).instanceCount).toBe(0);
   });
 
+  it('uploads and removes a server banner', async () => {
+    const tag = unique();
+    const instance = await api.createInstance({
+      name: `banner-${tag}`,
+      newWorld: worldSpec(`Banner World ${tag}`),
+      newProfile: profileSpec(`Banner Profile ${tag}`),
+    });
+    expect(instance.bannerVersion).toBeNull();
+    // The 8-byte PNG signature is all the sniffing looks at.
+    const png = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])], 'banner.png', {
+      type: 'image/png',
+    });
+    const withBanner = await api.uploadInstanceBanner(instance.id, png);
+    expect(withBanner.bannerVersion).not.toBeNull();
+    expect(api.instanceBannerUrl(withBanner)).toBeTruthy();
+
+    const text = new File(['not an image'], 'banner.txt', { type: 'text/plain' });
+    await expect(api.uploadInstanceBanner(instance.id, text)).rejects.toThrow(/PNG, JPEG or WebP/);
+
+    const cleared = await api.removeInstanceBanner(instance.id);
+    expect(cleared.bannerVersion).toBeNull();
+    expect(api.instanceBannerUrl(cleared)).toBeNull();
+    await api.deleteInstance(instance.id);
+  });
+
+  it('refuses to open a world with an older version or the wrong layout', async () => {
+    const tag = unique();
+    const first = await api.createInstance({
+      name: `compat-${tag}`,
+      newWorld: worldSpec(`Compat World ${tag}`),
+      newProfile: profileSpec(`Compat Paper ${tag}`),
+      start: true,
+    });
+    await waitState(first.id, 'running');
+    await api.runAction(first.id, 'stop');
+    await waitState(first.id, 'stopped');
+    const world = await api.getWorld(first.worldId);
+    expect(world).toMatchObject({ generated: true, layout: 'bukkit', savedWith: '1.21.4' });
+    await api.deleteInstance(first.id);
+
+    // Older than the version that last saved it.
+    await expect(
+      api.createInstance({
+        name: `older-${tag}`,
+        worldId: world.id,
+        newProfile: { ...profileSpec(`Older ${tag}`), version: '1.20.6' },
+      }),
+    ).rejects.toThrow(/last saved by Minecraft 1\.21\.4/);
+    // Same version, but vanilla can't find Paper's split Nether and End.
+    await expect(
+      api.createInstance({
+        name: `vanilla-${tag}`,
+        worldId: world.id,
+        newProfile: { ...profileSpec(`Vanilla ${tag}`), softwareId: 'vanilla' },
+      }),
+    ).rejects.toThrow(/saved by Paper/);
+    // Nothing was left behind by the refusals.
+    expect((await api.getWorld(world.id)).attachedInstanceId).toBeNull();
+  });
+
+  it('reorders servers', async () => {
+    const tag = unique();
+    const created: Instance[] = [];
+    for (const index of [0, 1, 2]) {
+      created.push(
+        await api.createInstance({
+          name: `order-${index}-${tag}`,
+          newWorld: worldSpec(`Order ${index} ${tag}`),
+          newProfile: profileSpec(`Order ${index} ${tag}`),
+        }),
+      );
+    }
+    const [a, b, c] = created.map((instance) => instance.id);
+    const ours = (list: Instance[]) => list.map((instance) => instance.id).filter((id) => [a, b, c].includes(id));
+    expect(ours(await api.listInstances())).toEqual([a, b, c]);
+
+    const others = (await api.listInstances()).map((instance) => instance.id).filter((id) => ![a, b, c].includes(id));
+    const reordered = await api.reorderInstances([c, a, b, ...others]);
+    expect(ours(reordered)).toEqual([c, a, b]);
+    expect(ours(await api.listInstances())).toEqual([c, a, b]);
+    await expect(api.reorderInstances([a, a])).rejects.toThrow(/once/);
+
+    for (const id of [a, b, c]) await api.deleteInstance(id);
+  });
+
   it('rejects asking for both an existing and a new world', async () => {
     const world = await api.createWorld(worldSpec(`Either ${unique()}`));
     await expect(
@@ -161,6 +246,19 @@ describe.each(targets)('contract: $name', ({ mode, base }) => {
     expect(status.state).toBe('running');
 
     expect((await api.getWorld(instance.worldId)).generated).toBe(true);
+
+    // Configuration changes ask the running server to restart; renames don't.
+    expect((await api.getInstance(instance.id)).restartRequired).toBe(false);
+    await api.updateProfile(instance.profileId, { name: `Renamed ${tag}` });
+    expect((await api.getInstance(instance.id)).restartRequired).toBe(false);
+    await api.saveProfileProperties(instance.profileId, { motd: `Hello ${tag}` });
+    expect((await api.getInstance(instance.id)).restartRequired).toBe(true);
+    await api.runAction(instance.id, 'restart');
+    await until(
+      'restarted with the change',
+      () => api.getInstance(instance.id),
+      (current: Instance) => current.state === 'running' && !current.restartRequired,
+    );
 
     await api.runAction(instance.id, 'stop');
     await waitState(instance.id, 'stopped');

@@ -4,7 +4,8 @@
 //! ones a real server exercises.
 //!
 //! Test hooks (sent as console commands):
-//! `lodestone:join <name>`, `lodestone:leave <name>`, `lodestone:crash`.
+//! `lodestone:join <name>`, `lodestone:join-quietly <name>` (no join line,
+//! as with plugins that rewrite it), `lodestone:leave <name>`, `lodestone:crash`.
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -96,7 +97,7 @@ impl Runtime for FakeRuntime {
                 started: std::time::Instant::now(),
             },
         );
-        Ok(Process { container_id, events, rcon_addr })
+        Ok(Process { container_id, events, rcon_addr, backlog: Vec::new() })
     }
 
     async fn adopt(&self, _instance_id: &str) -> AppResult<Option<Process>> {
@@ -464,6 +465,12 @@ impl Sim {
             }
             "lodestone:join" => {
                 self.join(arg(0)).await;
+                String::new()
+            }
+            // A join whose log line a plugin has rewritten, so only `list` sees it.
+            "lodestone:join-quietly" => {
+                self.state.lock().unwrap().online.insert(arg(0).to_owned());
+                self.log("INFO", format!("[+] Welcome back, {}!", arg(0))).await;
                 String::new()
             }
             "lodestone:leave" => {

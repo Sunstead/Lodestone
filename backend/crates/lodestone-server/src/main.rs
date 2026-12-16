@@ -214,6 +214,7 @@ async fn main() -> anyhow::Result<()> {
         accept_eula: args.accept_eula,
         stop_timeout: Duration::from_secs(args.stop_timeout),
         fake_speed: args.fake_speed,
+        sample_interval: Duration::from_millis(2500),
         host_data_dir: args.host_data_dir,
         game_ports: args.game_ports,
         docker_network: args.docker_network,

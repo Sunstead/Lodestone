@@ -515,6 +515,12 @@ pub struct Instance {
     pub job_id: Option<String>,
     pub profile: InstanceProfileRef,
     pub world: InstanceWorldRef,
+    /// Changes whenever the uploaded banner does; `None` means the server has
+    /// no banner and the UI draws its generated one.
+    pub banner_version: Option<String>,
+    /// The server is running with an older copy of its configuration or
+    /// world settings: a restart applies the changes.
+    pub restart_required: bool,
 }
 
 /// The SRV record that lets players join a server by name, without a port.
@@ -581,6 +587,15 @@ pub struct CreateInstanceRequest {
     /// Start the instance as soon as it exists.
     #[ts(optional)]
     pub start: Option<bool>,
+}
+
+/// The caller's servers, top first. Servers left out keep their relative
+/// order, after these.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ReorderInstancesRequest {
+    pub ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
@@ -725,6 +740,10 @@ pub enum ConsoleSource {
 pub struct ConsoleLine {
     /// Monotonic id so the client can de-duplicate replays.
     pub id: String,
+    /// Increases with every line and across Lodestone restarts; the console
+    /// stream takes `?after=<seq>` to replay what a client missed.
+    #[ts(type = "number")]
+    pub seq: u64,
     /// Unix milliseconds.
     #[ts(type = "number")]
     pub ts: i64,

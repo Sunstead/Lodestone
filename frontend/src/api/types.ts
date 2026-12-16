@@ -168,6 +168,7 @@ export type { SoftwareVersion } from './generated/SoftwareVersion';
 export type { SwitchWorldRequest } from './generated/SwitchWorldRequest';
 export type { SystemInfo } from './generated/SystemInfo';
 export type { UpdateContentRequest } from './generated/UpdateContentRequest';
+export type { ReorderInstancesRequest } from './generated/ReorderInstancesRequest';
 export type { UpdateInstanceRequest } from './generated/UpdateInstanceRequest';
 export type { UpdateMeRequest } from './generated/UpdateMeRequest';
 export type { UpdateProfileRequest } from './generated/UpdateProfileRequest';

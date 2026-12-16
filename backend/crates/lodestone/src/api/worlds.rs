@@ -13,7 +13,7 @@ use crate::model::{
     UpdateScheduleRequest, UpdateWorldRequest, World, WorldLayout, WorldStatus,
 };
 use crate::store::Asset;
-use crate::supervisor;
+use crate::supervisor::{self, ConfigScope};
 use crate::util::{dir_size, new_id, now_iso, slugify};
 
 const MAX_WORLD_SIZE: u32 = 29_999_984;
@@ -95,6 +95,22 @@ pub async fn update(
             "Seed, level type and structures are fixed once a world has generated. Create a new world to change them.",
         ));
     }
+    // Everything but the name is a server.properties setting.
+    let needs_restart = patch.level_type.is_some()
+        || patch.seed.is_some()
+        || patch.max_world_size.is_some()
+        || patch.generate_structures.is_some()
+        || patch.difficulty.is_some()
+        || patch.gamemode.is_some()
+        || patch.hardcore.is_some()
+        || patch.allow_nether.is_some()
+        || patch.spawn_protection.is_some()
+        || patch.spawn_monsters.is_some()
+        || patch.spawn_npcs.is_some()
+        || patch.pvp.is_some()
+        || patch.allow_flight.is_some()
+        || patch.enable_command_block.is_some()
+        || patch.data_packs.is_some();
     if let Some(name) = patch.name {
         let name = name.trim();
         if name.is_empty() {
@@ -133,6 +149,9 @@ pub async fn update(
     );
     world.updated_at = now_iso();
     app.store.update_world(&world).await?;
+    if needs_restart {
+        supervisor::config_changed(&app, ConfigScope::World(&world.id));
+    }
     app.events.changed(ResourceKind::Worlds, Some(world.id.clone()));
     app.events.changed(ResourceKind::Instances, None);
     Ok(Json(world))

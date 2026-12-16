@@ -73,6 +73,7 @@ pub fn router(state: AppState) -> Router {
         )
         // instances
         .route("/instances", get(instances::list).post(instances::create))
+        .route("/instances/order", axum::routing::put(instances::reorder))
         .route("/instances/{id}", get(instances::get).patch(instances::update).delete(instances::delete))
         .route("/instances/{id}/world", post(instances::switch_world))
         .route("/instances/{id}/actions", post(instances::action))
@@ -80,6 +81,13 @@ pub fn router(state: AppState) -> Router {
         .route("/instances/{id}/console", get(instances::console).post(instances::send_command))
         .route("/instances/{id}/console/stream", get(instances::console_stream))
         .route("/instances/{id}/players", get(instances::players).post(instances::player_action))
+        .route(
+            "/instances/{id}/banner",
+            get(instances::banner)
+                .put(instances::put_banner)
+                .delete(instances::delete_banner)
+                .layer(DefaultBodyLimit::max(instances::BANNER_LIMIT * 2)),
+        )
         .route_layer(middleware::from_fn_with_state(state.clone(), require_user))
         .route("/health", get(system::health))
         .fallback(api_not_found)

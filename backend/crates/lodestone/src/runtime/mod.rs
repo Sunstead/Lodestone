@@ -83,6 +83,9 @@ pub struct Process {
     pub events: mpsc::Receiver<ProcessEvent>,
     /// Where Lodestone reaches the server's RCON.
     pub rcon_addr: SocketAddr,
+    /// Output from before Lodestone attached (a re-adopted server's recent
+    /// log). For the console only: it already happened.
+    pub backlog: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]

@@ -37,4 +37,14 @@ lastError: string | null,
 /**
  * The job preparing or changing this instance right now, if any.
  */
-jobId: string | null, profile: InstanceProfileRef, world: InstanceWorldRef, };
+jobId: string | null, profile: InstanceProfileRef, world: InstanceWorldRef, 
+/**
+ * Changes whenever the uploaded banner does; `None` means the server has
+ * no banner and the UI draws its generated one.
+ */
+bannerVersion: string | null, 
+/**
+ * The server is running with an older copy of its configuration or
+ * world settings: a restart applies the changes.
+ */
+restartRequired: boolean, };

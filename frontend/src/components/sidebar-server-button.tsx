@@ -13,6 +13,7 @@ import {
 } from '@sunstead/ui/components/resizable-sidebar';
 import { ServerStateDot } from '#/components/server-state';
 import type { Instance } from '#/api/types';
+import type { CSSProperties, ReactNode } from 'react';
 import { Box, Boxes, Layers, MoreVertical, Play, RotateCw, Square, Trash2 } from 'lucide-react';
 
 export function SidebarInstanceButton({
@@ -25,6 +26,7 @@ export function SidebarInstanceButton({
   onStop,
   onRestart,
   onDelete,
+  sortable,
 }: {
   instance: Instance;
   active?: boolean;
@@ -35,13 +37,20 @@ export function SidebarInstanceButton({
   onStop: () => void;
   onRestart: () => void;
   onDelete: () => void;
+  /** Wiring from a sortable list: where the item is and its drag handle. */
+  sortable?: { ref: (node: HTMLElement | null) => void; style: CSSProperties; dragging: boolean; handle: ReactNode };
 }) {
   const { name, state, profile, world } = instance;
   const running = state === 'running';
   const transitioning = state === 'starting' || state === 'stopping';
 
   return (
-    <SidebarMenuItem>
+    <SidebarMenuItem
+      ref={sortable?.ref}
+      style={sortable?.style}
+      className={`group/drag ${sortable?.dragging ? 'z-20 opacity-90 shadow-lg' : ''}`}
+    >
+      {sortable?.handle}
       <SidebarMenuButton
         onClick={onClick}
         aria-current={active ? 'page' : undefined}
@@ -71,7 +80,7 @@ export function SidebarInstanceButton({
                   variant='ghost'
                   size='icon'
                   aria-label={`${name} actions`}
-                  className='size-8! shrink-0'
+                  className='size-8! shrink-0 text-muted-foreground hover:bg-foreground/10! hover:text-foreground! aria-expanded:bg-foreground/10! aria-expanded:text-foreground! dark:hover:bg-foreground/15!'
                 >
                   <MoreVertical />
                 </Button>

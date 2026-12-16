@@ -1,3 +1,4 @@
+import { Button } from '@sunstead/ui/components/button';
 import { Avatar, AvatarFallback } from '@sunstead/ui/components/avatar';
 import {
   Card,
@@ -17,8 +18,9 @@ import {
   TableHeader,
   TableRow,
 } from '@sunstead/ui/components/table';
-import { useConsoleTail, useInstance, useInstanceStatus, usePlayers, useSettings } from '#/api/queries';
-import type { ConsoleLine, InstanceStatus } from '#/api/types';
+import { useConsole, useInstance, useInstanceStatus, usePlayers, useSettings } from '#/api/queries';
+import type { InstanceStatus } from '#/api/types';
+import { ChangeWorldDialog } from '#/components/change-world-dialog';
 import { KeyValue, SectionHeading } from '#/components/page-parts';
 import { ServerAddressCard } from '#/components/server-address-card';
 import { ServerStateBadge } from '#/components/server-state';
@@ -195,13 +197,10 @@ export function DashboardPage({
   const statusQuery = useInstanceStatus(instanceId);
   const instanceQuery = useInstance(instanceId);
   const players = usePlayers(instanceId);
-  const consoleTail = useConsoleTail(instanceId);
+  const consoleFeed = useConsole(instanceId);
   const settings = useSettings();
-  const [latest, setLatest] = useState<ConsoleLine[]>([]);
-
-  useEffect(() => {
-    if (consoleTail.data) setLatest(consoleTail.data.slice(-9));
-  }, [consoleTail.data]);
+  const latest = consoleFeed.lines.slice(-9);
+  const [changeWorldOpen, setChangeWorldOpen] = useState(false);
 
   const live = status ?? statusQuery.data;
   const memoryHistory = useHistory(live?.memory.usedBytes ? percent(live.memory.usedBytes, live.memory.limitBytes) : undefined);
@@ -247,7 +246,7 @@ export function DashboardPage({
               type='button'
               disabled={!onOpenProfile}
               onClick={onOpenProfile}
-              className='flex items-center gap-3 rounded-md border p-3 text-left transition-colors enabled:hover:bg-muted/60'
+              className='flex items-center gap-3 rounded-md border p-3 text-left transition-colors enabled:hover:bg-foreground/5'
             >
               <span className='flex size-9 shrink-0 items-center justify-center rounded-md border bg-muted/40'>
                 <Box className='size-4 text-muted-foreground' />
@@ -266,7 +265,7 @@ export function DashboardPage({
               type='button'
               disabled={!onOpenWorld}
               onClick={onOpenWorld}
-              className='flex items-center gap-3 rounded-md border p-3 text-left transition-colors enabled:hover:bg-muted/60'
+              className='flex items-center gap-3 rounded-md border p-3 text-left transition-colors enabled:hover:bg-foreground/5'
             >
               <span className='flex size-9 shrink-0 items-center justify-center rounded-md border bg-muted/40'>
                 <Layers className='size-4 text-muted-foreground' />
@@ -281,9 +280,16 @@ export function DashboardPage({
                 </span>
               </span>
             </button>
+            <div className='sm:col-span-2 flex justify-end'>
+              <Button variant='outline' size='sm' onClick={() => setChangeWorldOpen(true)}>
+                <Layers />
+                Change world…
+              </Button>
+            </div>
           </CardContent>
         </Card>
       ) : null}
+      {instance ? <ChangeWorldDialog instance={instance} open={changeWorldOpen} onOpenChange={setChangeWorldOpen} /> : null}
 
       {instance ? <ServerAddressCard instance={instance} publicAddress={settings.data?.publicAddress ?? ''} /> : null}
 

@@ -13,7 +13,7 @@ test('launch a world, use the console, stop the server', async ({ page }) => {
   await expect(page.getByRole('dialog', { name: 'Launch a world' })).toBeVisible();
   await page.getByLabel('World name').fill('E2E Survival');
   await page.getByRole('button', { name: 'Launch server' }).click();
-  await page.getByRole('button', { name: 'Open server' }).click();
+  await page.getByRole('button', { name: 'Open console' }).click();
 
   // Preparing → starting → online, driven by real backend events.
   await expect(page.getByText('Online').first()).toBeVisible({ timeout: 30_000 });
@@ -60,6 +60,8 @@ test('install a plugin with its dependency from the configuration', async ({ pag
   await plan.getByRole('button', { name: /^Install 2/ }).click();
   await expect(plan).toBeHidden();
 
-  await expect(page.getByRole('tab', { name: 'Installed (2)' })).toBeVisible();
+  // Installing keeps you on the search results, so more can be queued.
+  await expect(page.getByLabel('Search Modrinth plugins')).toBeVisible();
+  await page.getByRole('tab', { name: 'Installed (2)' }).click();
   await expect(page.getByText('Needed by WorldGuard')).toBeVisible();
 });

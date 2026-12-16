@@ -75,7 +75,7 @@ The dev scripts pass `--dev-user dev` unless `LODESTONE_OIDC_ISSUER` is set.
   - The demo mirrors all of this in `frontend/src/api/demo-content.ts`.
 - **Runtimes:** `runtime::Runtime` is the seam.
   - `FakeRuntime` prints realistic log lines, writes a real `level.dat`, serves **real RCON** on the instance's RCON port, and simulates loader installers (`run_task`). So the supervisor, console and player code paths are identical to real servers.
-  - Test hooks are sent as console commands: `lodestone:join <name>`, `lodestone:leave <name>`, `lodestone:crash`.
+  - Test hooks are sent as console commands: `lodestone:join <name>`, `lodestone:join-quietly <name>` (online without a join line, so only the RCON `list` poll finds them), `lodestone:leave <name>`, `lodestone:crash`.
 - **Nothing Minecraft-related is bundled.** Jars come from publishers at runtime via `software::SoftwareProvider` and are hash-verified by `cache::BlobCache`. They run in stock `eclipse-temurin:<java>-jre` images.
   - Forge and NeoForge resolve to `Launch::Installer`. The installer runs once into `cache/installs/<key>`, and servers launch with `@libraries/.../unix_args.txt`.
   - `eula.txt` is only written after the server's owner accepts the EULA.

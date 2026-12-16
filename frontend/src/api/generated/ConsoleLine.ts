@@ -8,6 +8,11 @@ export type ConsoleLine = {
  */
 id: string, 
 /**
+ * Increases with every line and across Lodestone restarts; the console
+ * stream takes `?after=<seq>` to replay what a client missed.
+ */
+seq: number, 
+/**
  * Unix milliseconds.
  */
 ts: number, level: LogLevel, message: string, source: ConsoleSource, };

@@ -30,11 +30,29 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@sunstead/ui/components/dropdown-menu';
-import { ChevronsUpDown, LogOut } from 'lucide-react';
+import { ChevronsUpDown, GripVertical, LogOut } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { SidebarInstanceButton } from './sidebar-server-button';
 import { signOut } from '#/api/client';
-import { useInstanceAction, useMe, useSystem } from '#/api/queries';
+import { useInstanceAction, useMe, useReorderInstances, useSystem } from '#/api/queries';
+import {
+  closestCenter,
+  DndContext,
+  KeyboardSensor,
+  PointerSensor,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from '@dnd-kit/core';
+import { restrictToVerticalAxis } from '#/lib/dnd';
+import {
+  arrayMove,
+  SortableContext,
+  sortableKeyboardCoordinates,
+  useSortable,
+  verticalListSortingStrategy,
+} from '@dnd-kit/sortable';
+import { CSS } from '@dnd-kit/utilities';
 import type { Instance } from '#/api/types';
 
 /**
@@ -47,7 +65,8 @@ export type Section = 'instance' | 'profile' | 'world' | 'directory';
 /**
  * Every page is owned by exactly one section:
  *
- *   instance   what the container is doing right now
+ *   instance   what the container is doing right now, plus shortcuts that
+ *              edit its configuration and world in place
  *   profile    software, version, mods, properties, limits
  *   world      terrain, gameplay rules, backups
  *   directory  the lists of configurations and worlds
@@ -56,6 +75,11 @@ export const PAGES = [
   { id: 'dashboard', label: 'Dashboard', icon: Gauge, section: 'instance' },
   { id: 'console', label: 'Console', icon: Terminal, section: 'instance' },
   { id: 'players', label: 'Players', icon: UserGroup, section: 'instance' },
+  // The server's configuration and world, edited from the server itself.
+  { id: 'server-settings', label: 'Settings', icon: Settings, section: 'instance' },
+  { id: 'server-mods', label: 'Mods & Plugins', icon: Puzzle, section: 'instance' },
+  { id: 'server-properties', label: 'Properties', icon: FileText, section: 'instance' },
+  { id: 'server-gameplay', label: 'Gameplay', icon: Gamepad2, section: 'instance' },
 
   { id: 'gameplay', label: 'Gameplay', icon: Gamepad2, section: 'world' },
   { id: 'generation', label: 'Generation', icon: Layers, section: 'world' },
@@ -78,6 +102,8 @@ export const PAGES = [
 
 export type Page = (typeof PAGES)[number]['id'];
 export type PageMeta = (typeof PAGES)[number];
+/** A page as a tab: its label may be specialised (e.g. "Plugins" on Paper). */
+export type PageTab = { id: Page; label: string; icon: LucideIcon };
 
 export function isPage(value: unknown): value is Page {
   return PAGES.some((page) => page.id === value);
@@ -141,6 +167,18 @@ export function LodestoneSidebar({
   children: ReactNode;
 }) {
   const running = instances.filter((instance) => instance.state === 'running').length;
+  const reorder = useReorderInstances();
+  const sensors = useSensors(
+    // A short drag threshold keeps clicks on the handle from starting a drag.
+    useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
+  const onDragEnd = ({ active, over }: DragEndEvent) => {
+    if (!over || active.id === over.id) return;
+    const ids = instances.map((instance) => instance.id);
+    const next = arrayMove(ids, ids.indexOf(String(active.id)), ids.indexOf(String(over.id)));
+    reorder.mutate(next);
+  };
 
   const links = [
     { label: 'Configurations', icon: Box, page: 'profiles' as Page, onClick: onOpenConfigurations },
@@ -172,17 +210,31 @@ export function LodestoneSidebar({
                 No servers yet — launch a world to create one.
               </p>
             ) : (
-              instances.map((instance) => (
-                <SidebarServerRow
-                  key={instance.id}
-                  instance={instance}
-                  active={instance.id === activeInstanceId}
-                  onSelect={() => onInstanceSelect(instance.id)}
-                  onOpenConfig={() => onInstanceOpenConfig(instance)}
-                  onOpenWorld={() => onInstanceOpenWorld(instance)}
-                  onDelete={() => onInstanceDelete(instance)}
-                />
-              ))
+              <DndContext
+                sensors={sensors}
+                collisionDetection={closestCenter}
+                modifiers={[restrictToVerticalAxis]}
+                onDragEnd={onDragEnd}
+                accessibility={{
+                  screenReaderInstructions: {
+                    draggable: 'To reorder, press space or enter, use the arrow keys to move, then space or enter to drop.',
+                  },
+                }}
+              >
+                <SortableContext items={instances.map((instance) => instance.id)} strategy={verticalListSortingStrategy}>
+                  {instances.map((instance) => (
+                    <SidebarServerRow
+                      key={instance.id}
+                      instance={instance}
+                      active={instance.id === activeInstanceId}
+                      onSelect={() => onInstanceSelect(instance.id)}
+                      onOpenConfig={() => onInstanceOpenConfig(instance)}
+                      onOpenWorld={() => onInstanceOpenWorld(instance)}
+                      onDelete={() => onInstanceDelete(instance)}
+                    />
+                  ))}
+                </SortableContext>
+              </DndContext>
             )}
           </SidebarMenu>
         </SidebarGroup>
@@ -240,7 +292,7 @@ function AccountMenu({ onOpenSettings }: { onOpenSettings: () => void }) {
         render={
           <button
             type='button'
-            className='flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+            className='flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-foreground/5 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
           />
         }
       >
@@ -294,9 +346,30 @@ function SidebarServerRow({
   onDelete: () => void;
 }) {
   const action = useInstanceAction(instance.id);
+  const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({
+    id: instance.id,
+  });
 
   return (
     <SidebarInstanceButton
+      sortable={{
+        ref: setNodeRef,
+        style: { transform: CSS.Translate.toString(transform), transition },
+        dragging: isDragging,
+        handle: (
+          <button
+            type='button'
+            ref={setActivatorNodeRef}
+            {...attributes}
+            {...listeners}
+            aria-label={`Move ${instance.name}`}
+            title='Drag to reorder'
+            className='absolute top-1/2 left-0 z-10 flex h-10 w-4 -translate-y-1/2 cursor-grab touch-none items-center justify-center text-muted-foreground opacity-0 transition-opacity group-hover/drag:opacity-100 hover:text-foreground focus-visible:opacity-100 active:cursor-grabbing'
+          >
+            <GripVertical className='size-3.5' />
+          </button>
+        ),
+      }}
       instance={instance}
       active={active}
       onClick={onSelect}
@@ -321,7 +394,7 @@ export function PageRibbon({
   onPageSelect,
   label,
 }: {
-  pages: readonly { id: Page; label: string; icon: LucideIcon }[];
+  pages: readonly PageTab[];
   activePage: Page;
   onPageSelect: (page: Page) => void;
   /** Names the asset these pages belong to, for screen readers. */
@@ -341,7 +414,7 @@ export function PageRibbon({
             event.preventDefault();
             onPageSelect(id);
           }}
-          className={`flex h-full shrink-0 items-center gap-2 px-4 py-4 text-sm font-medium transition-colors hover:bg-muted/60 ${
+          className={`flex h-full shrink-0 items-center gap-2 px-4 py-4 text-sm font-medium transition-colors hover:bg-foreground/5 hover:text-foreground ${
             activePage === id ? 'shadow-[inset_0_-4px_0_0_var(--color-main)]' : 'text-muted-foreground'
           }`}
         >

@@ -512,7 +512,7 @@ export function WorldDetailPage({
                 </p>
               ) : null}
               {worldDownloadUrl(data.id) ? (
-                <Button variant='outline' size='sm' className='w-full' render={<a href={worldDownloadUrl(data.id)!} download />}>
+                <Button variant='outline' size='sm' className='w-full' nativeButton={false} render={<a href={worldDownloadUrl(data.id)!} download />}>
                   <Download /> Download as .zip
                 </Button>
               ) : (

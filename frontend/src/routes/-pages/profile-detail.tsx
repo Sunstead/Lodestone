@@ -554,7 +554,7 @@ function AssociatedServersCard({
               <button
                 key={instance.id}
                 type='button'
-                className='flex items-center gap-2 rounded-md border px-3 py-2 text-sm hover:bg-muted/60'
+                className='flex items-center gap-2 rounded-md border px-3 py-2 text-sm hover:bg-foreground/5'
                 onClick={() => onOpenInstance(instance.id)}
               >
                 <ServerStateDot state={instance.state} className='size-2.5' />

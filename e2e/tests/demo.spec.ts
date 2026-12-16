@@ -36,6 +36,7 @@ test('a CurseForge file that must be downloaded by hand', async ({ page }) => {
   await expect(plan).toBeHidden();
 
   // Download it, then hand it back.
+  await page.getByRole('tab', { name: /^Installed/ }).click();
   await expect(page.getByText('Download this file yourself.')).toBeVisible();
   const download = page.waitForEvent('download');
   await page.getByRole('button', { name: 'Download' }).or(page.getByRole('link', { name: 'Download' })).first().click();

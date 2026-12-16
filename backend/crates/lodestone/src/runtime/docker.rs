@@ -209,6 +209,28 @@ impl DockerRuntime {
     }
 }
 
+/// The last `lines` lines a container printed, without following.
+async fn recent_logs(docker: &Docker, container_id: &str, lines: usize) -> Vec<String> {
+    let options = LogsOptions::<String> {
+        follow: false,
+        stdout: true,
+        stderr: true,
+        tail: lines.to_string(),
+        ..Default::default()
+    };
+    let mut logs = docker.logs(container_id, Some(options));
+    let mut text = String::new();
+    while let Some(Ok(chunk)) = logs.next().await {
+        match chunk {
+            LogOutput::StdOut { message } | LogOutput::StdErr { message } | LogOutput::Console { message } => {
+                text.push_str(&String::from_utf8_lossy(&message));
+            }
+            LogOutput::StdIn { .. } => {}
+        }
+    }
+    text.lines().map(|line| line.trim_end().to_owned()).filter(|line| !line.is_empty()).collect()
+}
+
 /// `DOCKER_HOST`, the standard socket, then Docker Desktop's per-user socket.
 fn connect() -> Result<Docker, String> {
     if std::env::var_os("DOCKER_HOST").is_some() || Path::new("/var/run/docker.sock").exists() {
@@ -374,6 +396,7 @@ impl Runtime for DockerRuntime {
             container_id: created.id,
             events,
             rcon_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, spec.ports.rcon)),
+            backlog: Vec::new(),
         })
     }
 
@@ -467,11 +490,15 @@ impl Runtime for DockerRuntime {
                 .find(|port| port.private_port == CONTAINER_RCON_PORT)
                 .and_then(|port| port.public_port)
                 .unwrap_or(CONTAINER_RCON_PORT);
-            let events = self.follow(docker.clone(), id.clone(), "200");
+            // The recent log is shown but not acted on (its joins, its "Done")
+            // since it already happened; only new output drives the supervisor.
+            let backlog = recent_logs(docker, &id, 200).await;
+            let events = self.follow(docker.clone(), id.clone(), "0");
             return Ok(Some(Process {
                 container_id: id,
                 events,
                 rcon_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, rcon_port)),
+                backlog,
             }));
         }
         Ok(None)

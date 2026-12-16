@@ -12,6 +12,7 @@ use crate::model::{
 use crate::properties;
 use crate::software;
 use crate::store::{AccessLists, Asset, ProfileRecord};
+use crate::supervisor::{self, ConfigScope};
 use crate::util::{new_id, now_iso};
 
 fn validate_memory(memory: &ProfileMemory) -> AppResult<()> {
@@ -100,6 +101,12 @@ pub async fn update(
 ) -> AppResult<Json<Profile>> {
     user.check(&app.store, Asset::Profile, &id).await?;
     let mut record = app.store.get_profile(&id).await?;
+    // Name, description and restart policy apply without a restart.
+    let needs_restart = patch.software_id.is_some()
+        || patch.version.is_some()
+        || patch.memory.is_some()
+        || patch.cpu_cores.is_some()
+        || patch.java_args.is_some();
     let p = &mut record.profile;
     if let Some(name) = patch.name {
         let name = name.trim();
@@ -144,6 +151,9 @@ pub async fn update(
     }
     p.updated_at = now_iso();
     app.store.update_profile(&record).await?;
+    if needs_restart {
+        supervisor::config_changed(&app, ConfigScope::Profile(&id));
+    }
     app.events.changed(ResourceKind::Profiles, Some(id));
     app.events.changed(ResourceKind::Instances, None);
     Ok(Json(record.profile))
@@ -239,6 +249,7 @@ pub async fn save_properties(
     }
     record.profile.updated_at = now_iso();
     app.store.update_profile(&record).await?;
+    supervisor::config_changed(&app, ConfigScope::Profile(&id));
     app.events.changed(ResourceKind::Profiles, Some(id));
     app.events.changed(ResourceKind::Instances, None);
     Ok(Json(property_file(&app, &record)))

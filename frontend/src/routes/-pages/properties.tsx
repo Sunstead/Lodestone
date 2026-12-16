@@ -73,11 +73,11 @@ function FieldRow({
   return (
     <div
       className={cn(
-        'flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center',
+        'flex flex-col gap-3 px-4 py-3.5 @2xl:flex-row @2xl:items-center',
         dirty && 'bg-main/5',
       )}
     >
-      <div className='min-w-0 sm:w-72 sm:shrink-0'>
+      <div className='min-w-0 @2xl:w-72 @2xl:shrink-0'>
         <div className='flex flex-wrap items-center gap-2'>
           <label htmlFor={`prop-${field.key}`} className='font-medium'>
             {field.label}
@@ -103,7 +103,7 @@ function FieldRow({
         <code className='mt-1 inline-block text-[11px] text-muted-foreground/70'>{field.key}</code>
       </div>
 
-      <div className='min-w-0 flex-1 sm:max-w-md'>
+      <div className='min-w-0 flex-1 @2xl:max-w-md'>
         {field.control === 'switch' ? (
           <div className='flex items-center gap-3'>
             <Switch
@@ -194,7 +194,7 @@ function FieldRow({
         )}
       </div>
 
-      <div className='flex items-center gap-1 sm:w-24 sm:shrink-0 sm:justify-end'>
+      <div className='flex items-center gap-1 @2xl:w-24 @2xl:shrink-0 @2xl:justify-end'>
         {value !== field.defaultValue ? (
           <TooltipProvider>
             <Tooltip>
@@ -228,8 +228,8 @@ function FieldRow({
  */
 function DerivedRow({ field }: { field: PropertyField }) {
   return (
-    <div className='flex flex-col gap-2 px-4 py-3.5 sm:flex-row sm:items-center'>
-      <div className='min-w-0 sm:w-72 sm:shrink-0'>
+    <div className='flex flex-col gap-2 px-4 py-3.5 @2xl:flex-row @2xl:items-center'>
+      <div className='min-w-0 @2xl:w-72 @2xl:shrink-0'>
         <div className='flex flex-wrap items-center gap-2'>
           <span className='font-medium'>{field.label}</span>
           <Badge variant='outline' className='gap-1'>
@@ -242,10 +242,10 @@ function DerivedRow({ field }: { field: PropertyField }) {
         </p>
         <code className='mt-1 inline-block text-[11px] text-muted-foreground/70'>{field.key}</code>
       </div>
-      <div className='min-w-0 flex-1 sm:max-w-md'>
+      <div className='min-w-0 flex-1 @2xl:max-w-md'>
         <p className='truncate font-mono text-sm text-muted-foreground'>{field.value || '—'}</p>
       </div>
-      <div className='sm:w-24 sm:shrink-0' />
+      <div className='@2xl:w-24 @2xl:shrink-0' />
     </div>
   );
 }
@@ -387,7 +387,7 @@ export function PropertiesPage({ profileId }: { profileId: string }) {
                     setNeedle('');
                   }}
                   className={cn(
-                    'flex w-full items-center justify-between gap-2 rounded-sm px-3 py-2 text-left text-sm transition-colors hover:bg-muted',
+                    'flex w-full items-center justify-between gap-2 rounded-sm px-3 py-2 text-left text-sm transition-colors hover:bg-foreground/5',
                     active && 'bg-sidebar-accent font-medium',
                   )}
                 >
@@ -419,7 +419,7 @@ export function PropertiesPage({ profileId }: { profileId: string }) {
           </Card>
         </aside>
 
-        <div className='min-w-0 space-y-3'>
+        <div className='@container min-w-0 space-y-3'>
           <div className='relative'>
             <Search aria-hidden='true' className='pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground' />
             <Input

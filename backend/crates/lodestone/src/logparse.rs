@@ -82,8 +82,59 @@ pub fn player_uuid(message: &str) -> Option<(&str, &str)> {
     is_player_name(name).then_some((name, uuid.trim()))
 }
 
+/// Java names, plus Bedrock players joining through Geyser/Floodgate, whose
+/// names carry a `.` or `*` prefix.
 fn is_player_name(name: &str) -> bool {
+    let name = name.strip_prefix(['.', '*']).unwrap_or(name);
     (1..=16).contains(&name.len()) && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// Names from a `list` reply. Handles vanilla
+/// (`There are 2 of a max of 20 players online: Steve, Alex`), Bukkit's
+/// `2/20` form and plugins that put names on following lines, grouped
+/// (`Admins: Steve`) or tagged (`[AFK] Alex`). `None` if it isn't a list reply.
+pub fn parse_list(reply: &str) -> Option<Vec<String>> {
+    let clean = strip_ansi(&strip_colors(reply)).into_owned();
+    let start = clean.find("online")?;
+    let rest = &clean[start + "online".len()..];
+    let rest = rest.trim_start_matches(['.', ':', ' ']);
+    let mut names = Vec::new();
+    for piece in rest.split([',', '\n']) {
+        let piece = piece.rsplit(':').next().unwrap_or(piece).trim();
+        let Some(name) = piece.split_whitespace().last() else { continue };
+        if is_player_name(name) && !names.iter().any(|known: &String| known.eq_ignore_ascii_case(name)) {
+            names.push(name.to_owned());
+        }
+    }
+    Some(names)
+}
+
+/// Removes ANSI escape sequences (`\x1b[0;33m`), which some servers and
+/// mod loaders print even without a terminal.
+pub fn strip_ansi(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\x1b') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\x1b' {
+            out.push(ch);
+            continue;
+        }
+        if chars.peek() == Some(&'[') {
+            chars.next();
+            // Parameters, then one final byte in `@`..=`~`.
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            chars.next();
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// Strips `§x` colour codes from command replies.
@@ -176,6 +227,32 @@ mod tests {
             player_uuid("UUID of player Steve is 8667ba71-b85a-4004-af54-457a9734eed7"),
             Some(("Steve", "8667ba71-b85a-4004-af54-457a9734eed7"))
         );
+    }
+
+    #[test]
+    fn detects_bedrock_players_and_ansi() {
+        assert_eq!(joined(".Steve joined the game"), Some(".Steve"));
+        assert_eq!(joined("*Bedrock_Alex left the game"), None);
+        assert_eq!(left("*Bedrock_Alex left the game"), Some("*Bedrock_Alex"));
+        let raw = "\x1b[0;33m[12:00:01 INFO]: Steve joined the game\x1b[m";
+        let clean = strip_ansi(raw);
+        assert_eq!(joined(parse_line(&clean).message), Some("Steve"));
+        assert_eq!(strip_ansi("plain"), "plain");
+    }
+
+    #[test]
+    fn parses_list_replies() {
+        assert_eq!(
+            parse_list("There are 2 of a max of 20 players online: Steve, .Alex"),
+            Some(vec!["Steve".to_owned(), ".Alex".to_owned()])
+        );
+        assert_eq!(parse_list("There are 0 of a max of 20 players online: "), Some(vec![]));
+        assert_eq!(parse_list("§6There are §c1§6/§c20§6 players online:\n§fSteve"), Some(vec!["Steve".to_owned()]));
+        assert_eq!(
+            parse_list("There are 2 out of maximum 20 players online.\nAdmins: [AFK] Steve\nDefault: Alex"),
+            Some(vec!["Steve".to_owned(), "Alex".to_owned()])
+        );
+        assert_eq!(parse_list("Unknown command"), None);
     }
 
     #[test]

@@ -25,9 +25,11 @@ import {
 import { Separator } from '@sunstead/ui/components/separator';
 import {
   useCreateInstance,
+  useProfiles,
   useSoftware,
   useWorlds,
 } from '#/api/queries';
+import { checkCompat, suggestVersion, type CompatProfile } from '#/lib/compat';
 import { AddressNameField } from '#/components/server-address-card';
 import type {
   CreateInstanceRequest,
@@ -42,7 +44,7 @@ import type {
 import { BevelButton } from '#/components/server-hero';
 import { formatBytes } from '#/lib/format';
 import {
-  Check,
+  Boxes,
   ChevronDown,
   Layers,
   Loader2,
@@ -77,27 +79,41 @@ const GAMEMODES: { value: GameMode; label: string }[] = [
 
 type Phase = 'configure' | 'launching' | 'done';
 
+const EMPTY_WORLD: CreateWorldRequest = {
+  name: '',
+  levelType: 'minecraft:normal',
+  seed: null,
+  generateStructures: true,
+  difficulty: 'normal',
+  gamemode: 'survival',
+  hardcore: false,
+  maxWorldSize: 29_999_984,
+  allowNether: true,
+};
+
 /**
  * The one-screen "launch a world" flow. It picks a world (or makes one),
- * pairs it with a configuration built from a recommended software + version,
- * then creates and starts the server in a single step.
- *
- * The full instance dialog still exists for people who want to reuse an
- * existing configuration; this is the shortcut for the common case.
+ * pairs it with an existing configuration or a new one built from a software
+ * and version, then creates and starts the server in a single step. Pairings
+ * the backend would refuse are flagged before launching.
  */
 export function LaunchWorldDialog({
   open,
   onOpenChange,
   worldId,
+  profileId,
   onLaunched,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** Preselects a world when launched from its page. */
   worldId?: string;
+  /** Preselects an existing configuration when launched from its page. */
+  profileId?: string;
   onLaunched: (instanceId: string) => void;
 }) {
   const worlds = useWorlds();
+  const profiles = useProfiles();
   const software = useSoftware();
   const createInstance = useCreateInstance();
 
@@ -109,6 +125,8 @@ export function LaunchWorldDialog({
   const [worldSource, setWorldSource] = useState<'existing' | 'new'>('existing');
   const [selectedWorldId, setSelectedWorldId] = useState('');
   const [serverName, setServerName] = useState('');
+  const [configSource, setConfigSource] = useState<'new' | 'existing'>('new');
+  const [selectedProfileId, setSelectedProfileId] = useState('');
 
   const options = software.data?.software ?? [];
   const [softwareId, setSoftwareId] = useState<ServerSoftwareId>('paper');
@@ -123,45 +141,70 @@ export function LaunchWorldDialog({
   const [rconPort, setRconPort] = useState<number | null>(null);
   const [hostname, setHostname] = useState('');
 
-  const [worldDraft, setWorldDraft] = useState<CreateWorldRequest>({
-    name: '',
-    levelType: 'minecraft:normal',
-    seed: null,
-    generateStructures: true,
-    difficulty: 'normal',
-    gamemode: 'survival',
-    hardcore: false,
-    maxWorldSize: 29_999_984,
-    allowNether: true,
-  });
+  const [worldDraft, setWorldDraft] = useState<CreateWorldRequest>(EMPTY_WORLD);
 
   const freeWorlds = useMemo(
     () => (worlds.data ?? []).filter((world) => world.attachedInstanceId === null),
     [worlds.data],
   );
 
-  // Reset to a fresh state each time the dialog opens.
+  const profileList = profiles.data ?? [];
+
+  // Reset to a fresh state each time the dialog opens, and refresh the world
+  // list so a world another tab just attached isn't offered.
   useEffect(() => {
     if (!open) return;
+    void worlds.refetch();
     setPhase('configure');
     setAdvancedOpen(false);
     setCreated(null);
     setError(null);
-    setWorldSource(freeWorlds.length > 0 ? 'existing' : 'new');
+    setWorldSource(freeWorlds.length > 0 || !worlds.isFetched ? 'existing' : 'new');
     const preselected = worldId && freeWorlds.some((world) => world.id === worldId) ? worldId : '';
-    setSelectedWorldId(preselected || freeWorlds[0]?.id || '');
+    setSelectedWorldId(preselected || (worldId ? '' : freeWorlds[0]?.id) || '');
     setServerName('');
+    setConfigSource(profileId ? 'existing' : 'new');
+    setSelectedProfileId(profileId ?? '');
+    setSoftwareId('paper');
+    setVersion('1.21.4');
+    setMaxMemory(4096);
     setMinecraftPort(null);
     setRconPort(null);
     setHostname('');
-    setWorldDraft((previous) => ({ ...previous, name: '' }));
+    setWorldDraft(EMPTY_WORLD);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
+  // The world list may arrive after opening: pick the asked-for world (or the
+  // first free one) once it does, rather than silently picking another.
+  useEffect(() => {
+    if (!open || worldSource !== 'existing' || selectedWorldId) return;
+    const preselected = worldId && freeWorlds.some((world) => world.id === worldId) ? worldId : '';
+    const next = preselected || freeWorlds[0]?.id;
+    if (next) setSelectedWorldId(next);
+    else if (worlds.isFetched && freeWorlds.length === 0) setWorldSource('new');
+  }, [open, worldSource, selectedWorldId, worldId, freeWorlds, worlds.isFetched]);
 
   const chosenWorld =
     worldSource === 'existing'
       ? freeWorlds.find((world) => world.id === selectedWorldId)
       : undefined;
+
+  // New configurations default to a version that can open the chosen world.
+  useEffect(() => {
+    if (!open || configSource !== 'new' || !chosenWorld?.savedWith || !selectedSoftware) return;
+    const next = suggestVersion(chosenWorld, selectedSoftware.versions.map((entry) => entry.version));
+    if (next) setVersion(next);
+    // Only when the world or software changes, not on every refetch.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, configSource, chosenWorld?.id, chosenWorld?.savedWith, softwareId]);
+
+  const chosenProfile = profileList.find((entry) => entry.id === selectedProfileId);
+  const target: CompatProfile | undefined =
+    configSource === 'existing'
+      ? chosenProfile
+      : { softwareId, software: selectedSoftware?.label ?? softwareId, version };
+  const compat = target ? checkCompat(chosenWorld ?? { ...worldDraft, generated: false, layout: 'vanilla', savedWith: null }, target) : null;
 
   const suggestedName = useMemo(() => {
     if (worldSource === 'existing') {
@@ -176,7 +219,8 @@ export function LaunchWorldDialog({
   const canLaunch =
     (worldSource === 'existing' ? selectedWorldId !== '' : worldDraft.name.trim().length > 0) &&
     (serverName.trim().length > 0 || suggestedName.trim().length > 0) &&
-    versions.length > 0;
+    (configSource === 'existing' ? !!chosenProfile : versions.some((entry) => entry.value === version)) &&
+    compat?.ok === true;
 
   const launch = async () => {
     setError(null);
@@ -194,12 +238,12 @@ export function LaunchWorldDialog({
         restartOnCrash: true,
         crashThreshold: 3,
       };
-      // World, configuration and instance are created in one transaction
-      // and started, so a failure never leaves orphans behind.
+      // World, configuration and instance are created in one transaction;
+      // starting happens after, in the background.
       const body: CreateInstanceRequest = {
         name: serverName.trim() || suggestedName.trim(),
         ...(worldSource === 'new' ? { newWorld: worldDraft } : { worldId: selectedWorldId }),
-        newProfile,
+        ...(configSource === 'existing' ? { profileId: selectedProfileId } : { newProfile }),
         ...(minecraftPort !== null ? { minecraftPort } : {}),
         ...(rconPort !== null ? { rconPort } : {}),
         ...(hostname.trim() ? { hostname: hostname.trim() } : {}),
@@ -220,8 +264,8 @@ export function LaunchWorldDialog({
         <DialogHeader>
           <DialogTitle>Launch a world</DialogTitle>
           <DialogDescription>
-            Pick a world, choose the server software, and Lodestone creates a server and starts it.
-            The world and its new configuration are both kept.
+            Pick a world and a configuration, and Lodestone creates a server and starts it. The
+            world and configuration are both kept.
           </DialogDescription>
         </DialogHeader>
 
@@ -366,16 +410,80 @@ export function LaunchWorldDialog({
             <Separator />
 
             <FieldGroup>
-              <div className='flex items-start gap-2 rounded-md border bg-muted/40 p-3 text-sm'>
-                <Sparkles className='mt-0.5 size-4 shrink-0 text-main' />
-                <div className='min-w-0'>
-                  <p className='font-medium'>Recommended setup</p>
-                  <p className='text-xs text-muted-foreground'>
-                    Paper runs most plugins and performs well out of the box. Change the software below
-                    if this world is built for something else.
-                  </p>
+              <Field>
+                <FieldLabel>Configuration</FieldLabel>
+                <div className='flex items-center gap-1 rounded-md border p-1'>
+                  <Button
+                    variant={configSource === 'new' ? 'secondary' : 'ghost'}
+                    size='sm'
+                    aria-pressed={configSource === 'new'}
+                    onClick={() => setConfigSource('new')}
+                  >
+                    New configuration
+                  </Button>
+                  <Button
+                    variant={configSource === 'existing' ? 'secondary' : 'ghost'}
+                    size='sm'
+                    disabled={profileList.length === 0}
+                    aria-pressed={configSource === 'existing'}
+                    onClick={() => {
+                      setConfigSource('existing');
+                      if (!selectedProfileId) setSelectedProfileId(profileList[0]?.id ?? '');
+                    }}
+                  >
+                    {profileList.length === 0 ? 'None yet' : `Existing (${profileList.length})`}
+                  </Button>
                 </div>
-              </div>
+              </Field>
+
+              {configSource === 'existing' ? (
+                <Field>
+                  <Select
+                    value={selectedProfileId}
+                    items={profileList.map((entry) => ({
+                      value: entry.id,
+                      label: `${entry.name} · ${entry.software} ${entry.version}`,
+                    }))}
+                    onValueChange={(value) => value !== null && setSelectedProfileId(value)}
+                  >
+                    <SelectTrigger className='w-full'>
+                      <SelectValue placeholder='Pick a configuration' />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {profileList.map((entry) => {
+                        const fits = chosenWorld ? checkCompat(chosenWorld, entry).ok : true;
+                        return (
+                          <SelectItem key={entry.id} value={entry.id}>
+                            {entry.name} · {entry.software} {entry.version}
+                            {fits ? '' : ' · can’t open this world'}
+                          </SelectItem>
+                        );
+                      })}
+                    </SelectContent>
+                  </Select>
+                  {chosenProfile ? (
+                    <FieldDescription className='flex items-center gap-1.5'>
+                      <Boxes aria-hidden='true' className='size-3.5' />
+                      Uses its mods, properties and memory settings
+                      {chosenProfile.instanceCount > 0
+                        ? `, shared with ${chosenProfile.instanceCount} other server${chosenProfile.instanceCount === 1 ? '' : 's'}`
+                        : ''}
+                      .
+                    </FieldDescription>
+                  ) : null}
+                </Field>
+              ) : (
+                <div className='flex items-start gap-2 rounded-md border bg-muted/40 p-3 text-sm'>
+                  <Sparkles className='mt-0.5 size-4 shrink-0 text-main' />
+                  <div className='min-w-0'>
+                    <p className='font-medium'>Recommended setup</p>
+                    <p className='text-xs text-muted-foreground'>
+                      Paper runs most plugins and performs well out of the box. Change the software below
+                      if this world is built for something else.
+                    </p>
+                  </div>
+                </div>
+              )}
 
               <Field>
                 <FieldLabel htmlFor='launch-server-name'>Server name</FieldLabel>
@@ -389,6 +497,7 @@ export function LaunchWorldDialog({
 
               <AddressNameField id='launch-hostname' value={hostname} onChange={setHostname} />
 
+              {configSource === 'new' ? (
               <div className='grid grid-cols-1 gap-4 sm:grid-cols-2'>
                 <Field>
                   <FieldLabel>Software</FieldLabel>
@@ -436,10 +545,26 @@ export function LaunchWorldDialog({
                       ))}
                     </SelectContent>
                   </Select>
+                  {chosenWorld?.savedWith ? (
+                    <FieldDescription>Last saved by {chosenWorld.savedWith}.</FieldDescription>
+                  ) : null}
                 </Field>
               </div>
+              ) : null}
 
-              {selectedSoftware?.kind === 'mods' ? (
+              {compat && !compat.ok ? (
+                <div role='alert' className='flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm'>
+                  <TriangleAlert className='mt-0.5 size-4 shrink-0 text-destructive' />
+                  <p>{compat.message}</p>
+                </div>
+              ) : compat?.ok && compat.warning ? (
+                <div className='flex items-start gap-2 rounded-md border border-yellow-500/40 bg-yellow-500/10 p-3 text-sm'>
+                  <TriangleAlert className='mt-0.5 size-4 shrink-0 text-yellow-500' />
+                  <p className='text-xs text-muted-foreground'>{compat.warning}</p>
+                </div>
+              ) : null}
+
+              {configSource === 'new' && selectedSoftware?.kind === 'mods' ? (
                 <div className='flex items-start gap-2 rounded-md border border-yellow-500/40 bg-yellow-500/10 p-3 text-sm'>
                   <TriangleAlert className='mt-0.5 size-4 shrink-0 text-yellow-500' />
                   <div>
@@ -474,7 +599,8 @@ export function LaunchWorldDialog({
                       <Input
                         id='launch-memory'
                         type='number'
-                        value={maxMemory}
+                        disabled={configSource === 'existing'}
+                        value={configSource === 'existing' ? (chosenProfile?.memory.maxMb ?? maxMemory) : maxMemory}
                         className='tabular-nums'
                         onChange={(event) => setMaxMemory(Number(event.target.value))}
                       />
@@ -503,8 +629,9 @@ export function LaunchWorldDialog({
                     </Field>
                   </div>
                   <FieldDescription>
-                    A new configuration is created for this server with these limits. Each server needs
-                    its own ports.
+                    {configSource === 'existing'
+                      ? 'Memory comes from the configuration. Each server needs its own ports.'
+                      : 'A new configuration is created for this server with these limits. Each server needs its own ports.'}
                   </FieldDescription>
                 </div>
               ) : null}
@@ -528,11 +655,12 @@ export function LaunchWorldDialog({
         ) : (
           <div className='space-y-4 py-2'>
             <div className='flex items-start gap-3 rounded-md border border-main/40 bg-main/10 p-4'>
-              <Check className='mt-0.5 size-5 shrink-0 text-main' />
+              <Loader2 aria-hidden='true' className='mt-0.5 size-5 shrink-0 animate-spin text-main' />
               <div className='min-w-0'>
-                <p className='font-medium'>Server launched</p>
+                <p className='font-medium'>Preparing {created?.name}…</p>
                 <p className='text-sm text-muted-foreground'>
-                  {created?.name} is starting. Join at <code className='text-xs'>{created?.address}</code>.
+                  Lodestone is downloading what it needs and starting the server. Follow along in the
+                  console; once it's running, join at <code className='text-xs'>{created?.address}</code>.
                 </p>
               </div>
             </div>
@@ -548,7 +676,9 @@ export function LaunchWorldDialog({
                   <Server className='size-4' /> Software
                 </span>
                 <Badge variant='secondary'>
-                  {selectedSoftware?.label ?? softwareId} {version}
+                  {configSource === 'existing' && chosenProfile
+                    ? `${chosenProfile.name} · ${chosenProfile.software} ${chosenProfile.version}`
+                    : `${selectedSoftware?.label ?? softwareId} ${version}`}
                 </Badge>
               </div>
             </div>
@@ -565,7 +695,7 @@ export function LaunchWorldDialog({
               }}
             >
               <Play />
-              Open server
+              Open console
             </BevelButton>
           ) : (
             <>

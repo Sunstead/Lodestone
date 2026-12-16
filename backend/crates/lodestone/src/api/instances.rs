@@ -3,9 +3,11 @@ use std::convert::Infallible;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures::{Stream, StreamExt};
 use serde::Deserialize;
@@ -19,8 +21,8 @@ use crate::error::{AppError, AppResult};
 use crate::model::{
     ActionRequest, BanEntry, CommandRequest, ConsoleLine, CreateInstanceRequest, DnsStatus, Instance, InstancePorts,
     InstanceProfileRef, InstanceStatus, InstanceWorldRef, JobKind, Player, PlayerActionKind, PlayerActionRequest,
-    PlayerCount, ResourceKind, ServerAction, ServerPlayers, ServerState, SwitchWorldRequest, UpdateInstanceRequest,
-    World,
+    PlayerCount, ReorderInstancesRequest, ResourceKind, ServerAction, ServerPlayers, ServerState, SwitchWorldRequest,
+    UpdateInstanceRequest, World,
 };
 use crate::store::{Asset, InstanceRecord, PlayerRef, ProfileRecord};
 use crate::supervisor;
@@ -70,6 +72,9 @@ fn build(
             version: profile.profile.version.clone(),
         },
         world: InstanceWorldRef { name: world.name.clone(), folder: world.folder.clone() },
+        banner_version: banner_version(app, &record.id),
+        restart_required: snapshot.restart_required
+            && matches!(snapshot.state, ServerState::Running | ServerState::Starting),
     }
 }
 
@@ -370,11 +375,37 @@ pub async fn delete(State(app): State<AppState>, user: CurrentUser, Path(id): Pa
     app.store.delete_instance(&id).await?;
     app.instances.forget(&id);
     let _ = tokio::fs::remove_dir_all(app.paths.instance(&id)).await;
+    let _ = tokio::fs::remove_file(app.paths.banner(&id)).await;
     app.events.deleted(ResourceKind::Instances, &id);
     app.dns.changed();
     app.events.changed(ResourceKind::Worlds, Some(record.world_id));
     app.events.changed(ResourceKind::Profiles, Some(record.profile_id));
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Reorders the caller's servers. Ids that aren't theirs are refused like
+/// any other unknown id.
+pub async fn reorder(
+    State(app): State<AppState>,
+    user: CurrentUser,
+    Json(req): Json<ReorderInstancesRequest>,
+) -> AppResult<Json<Vec<Instance>>> {
+    let mut seen = HashSet::new();
+    for id in &req.ids {
+        if !seen.insert(id.as_str()) {
+            return Err(AppError::bad_request("Each server can appear once."));
+        }
+        user.check(&app.store, Asset::Instance, id).await?;
+    }
+    let mut order = req.ids.clone();
+    for record in app.store.list_instances(Some(&user.id)).await? {
+        if !seen.contains(record.id.as_str()) {
+            order.push(record.id);
+        }
+    }
+    app.store.reorder_instances(&order).await?;
+    app.events.changed(ResourceKind::Instances, None);
+    list(State(app), user).await
 }
 
 /// Re-points an instance at another world, restarting it if it was running.
@@ -491,17 +522,44 @@ pub async fn send_command(
     Ok(Json(supervisor::command(&app, &id, &req.command).await?))
 }
 
+#[derive(Deserialize)]
+pub struct StreamQuery {
+    after: Option<u64>,
+}
+
 /// SSE: `console` events for every new line, `status` every 3 seconds.
+///
+/// A client that connects with `?after=<seq>` (or reconnects with
+/// `Last-Event-ID`) first gets the buffered lines it missed; one that
+/// doesn't gets the last 500. Each event's id is the line's `seq`.
 pub async fn console_stream(
     State(app): State<AppState>,
     user: CurrentUser,
     Path(id): Path<String>,
+    Query(query): Query<StreamQuery>,
+    headers: axum::http::HeaderMap,
 ) -> AppResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
     user.check(&app.store, Asset::Instance, &id).await?;
     let record = app.store.get_instance(&id).await?;
     let slot = app.instances.slot(&id);
-    let lines = BroadcastStream::new(slot.subscribe_console())
-        .filter_map(|line| async move { Some(Ok(Event::default().event("console").json_data(line.ok()?).ok()?)) });
+    let after = query.after.or_else(|| {
+        headers.get("last-event-id").and_then(|value| value.to_str().ok()).and_then(|value| value.parse().ok())
+    });
+    // Subscribe before reading the buffer so no line falls between the two.
+    let receiver = slot.subscribe_console();
+    let backlog = slot.console_since(after, 500);
+    let replayed = backlog.last().map(|line| line.seq).or(after);
+    let line_event =
+        |line: ConsoleLine| Event::default().id(line.seq.to_string()).event("console").json_data(&line).ok().map(Ok);
+    let replay = futures::stream::iter(backlog.into_iter().filter_map(line_event));
+    let live = BroadcastStream::new(receiver).filter_map(move |line| async move {
+        let line = line.ok()?;
+        if replayed.is_some_and(|seq| line.seq <= seq) {
+            return None;
+        }
+        line_event(line)
+    });
+    let lines = replay.chain(live);
     let world_id = record.world_id.clone();
     let statuses = IntervalStream::new(tokio::time::interval(Duration::from_secs(3))).filter_map(move |_| {
         let (app, id, world_id) = (app.clone(), id.clone(), world_id.clone());
@@ -658,4 +716,85 @@ pub async fn player_action(
     }
     app.events.changed(ResourceKind::Instances, Some(id.clone()));
     Ok(Json(player_view(&app, &record).await?))
+}
+
+/* ------------------------------------------------------------------------ */
+/* banner                                                                   */
+/* ------------------------------------------------------------------------ */
+
+/// Largest banner accepted. The route's body limit is a little higher so this
+/// check, with its readable message, is what people see.
+pub const BANNER_LIMIT: usize = 5 << 20;
+
+/// PNG, JPEG or WebP, judged by the file's first bytes.
+fn banner_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn banner_version(app: &AppState, id: &str) -> Option<String> {
+    let modified = std::fs::metadata(app.paths.banner(id)).ok()?.modified().ok()?;
+    Some(modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis().to_string())
+}
+
+pub async fn banner(State(app): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> AppResult<Response> {
+    user.check(&app.store, Asset::Instance, &id).await?;
+    let bytes = match tokio::fs::read(app.paths.banner(&id)).await {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(AppError::NotFound("This server has no banner.".into()))
+        }
+        Err(err) => return Err(anyhow::Error::from(err).into()),
+    };
+    let content_type = banner_type(&bytes).unwrap_or("application/octet-stream");
+    // The UI asks for `?v=<bannerVersion>`, so a cached copy is never stale.
+    Ok(([(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "private, max-age=31536000, immutable")], bytes)
+        .into_response())
+}
+
+pub async fn put_banner(
+    State(app): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> AppResult<Json<Instance>> {
+    user.check(&app.store, Asset::Instance, &id).await?;
+    app.store.get_instance(&id).await?;
+    if body.len() > BANNER_LIMIT {
+        return Err(AppError::bad_request("That image is too large. Banners can be up to 5 MB."));
+    }
+    if banner_type(&body).is_none() {
+        return Err(AppError::bad_request("Banners must be PNG, JPEG or WebP images."));
+    }
+    let path = app.paths.banner(&id);
+    let partial = app.paths.tmp().join(format!("banner-{}", new_id("tmp")));
+    if let Some(dir) = path.parent() {
+        tokio::fs::create_dir_all(dir).await.map_err(anyhow::Error::from)?;
+    }
+    tokio::fs::write(&partial, &body).await.map_err(anyhow::Error::from)?;
+    tokio::fs::rename(&partial, &path).await.map_err(anyhow::Error::from)?;
+    app.events.changed(ResourceKind::Instances, Some(id.clone()));
+    Ok(Json(load(&app, &id).await?))
+}
+
+pub async fn delete_banner(
+    State(app): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<Instance>> {
+    user.check(&app.store, Asset::Instance, &id).await?;
+    app.store.get_instance(&id).await?;
+    match tokio::fs::remove_file(app.paths.banner(&id)).await {
+        Ok(()) => app.events.changed(ResourceKind::Instances, Some(id.clone())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(anyhow::Error::from(err).into()),
+    }
+    Ok(Json(load(&app, &id).await?))
 }

@@ -2,7 +2,7 @@ import { SidebarTrigger } from '@sunstead/ui/components/resizable-sidebar';
 import { ChevronRight } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { PageRibbon } from './server-navigation';
-import type { Page, PageMeta } from './server-navigation';
+import type { Page, PageTab } from './server-navigation';
 
 /**
  * One breadcrumb step. When `onClick` is present the step is a link — that
@@ -29,7 +29,7 @@ export type Crumb = {
  */
 export function LocationHeader(
   props: {
-    pages?: readonly PageMeta[];
+    pages?: readonly PageTab[];
     activePage?: Page;
     onPageSelect?: (page: Page) => void;
     /** Names the asset these pages belong to, for screen readers. */
@@ -55,7 +55,7 @@ export function LocationHeader(
   }
 
   const { pages, activePage, onPageSelect, ribbonLabel } = props as {
-    pages: readonly PageMeta[];
+    pages: readonly PageTab[];
     activePage: Page;
     onPageSelect: (page: Page) => void;
     ribbonLabel: string;

@@ -63,6 +63,7 @@ import type {
 } from './types';
 import schema from '../../../shared/server-properties.schema.json';
 import * as demoContent from './demo-content';
+import { checkCompat } from '../lib/compat';
 
 /* ------------------------------------------------------------------ *
  * helpers
@@ -70,6 +71,9 @@ import * as demoContent from './demo-content';
 
 let seq = 0;
 const uid = (prefix: string) => `${prefix}-${(++seq).toString(36)}${Date.now().toString(36).slice(-4)}`;
+/** Console lines' `seq`, starting from the clock like the backend's. */
+let consoleSeq = Date.now() * 1000;
+const nextSeq = () => ++consoleSeq;
 
 const rand = (min: number, max: number) => min + Math.random() * (max - min);
 const int = (min: number, max: number) => Math.floor(rand(min, max + 1));
@@ -1029,13 +1033,14 @@ function seedConsole(instance: DemoInstance, history: { level: LogLevel; message
     ts -= gapMs;
     lines.push({
       id: uid('line'),
+      seq: 0,
       ts,
       level: entry.level,
       message: entry.message.replace(/\{name\}/g, pick(SURVIVAL_ONLINE).name),
       source: entry.message.startsWith('[Lodestone') ? 'lodestone' : 'server',
     });
   }
-  instance.console = lines.reverse();
+  instance.console = lines.reverse().map((line) => ({ ...line, seq: nextSeq() }));
 }
 
 function hydrateInstance(seed: InstanceSeed): void {
@@ -1061,6 +1066,8 @@ function hydrateInstance(seed: InstanceSeed): void {
     jobId: null,
     profile: { name: profile.profile.name, software: profile.profile.software, version: profile.profile.version },
     world: { name: world.world.name, folder: world.world.folder },
+    bannerVersion: null,
+    restartRequired: false,
   };
 
   const demoInstance: DemoInstance = {
@@ -1179,7 +1186,7 @@ function push(
   message: string,
   source: ConsoleLine['source'] = 'server',
 ): void {
-  const line: ConsoleLine = { id: uid('line'), ts: Date.now(), level, message, source };
+  const line: ConsoleLine = { id: uid('line'), seq: nextSeq(), ts: Date.now(), level, message, source };
   instance.console.push(line);
   if (instance.console.length > 2000) instance.console.splice(0, instance.console.length - 2000);
   instance.listeners.forEach((listener) => listener(line));
@@ -1307,6 +1314,13 @@ export function createWorld(request: CreateWorldRequest): World {
 }
 
 export function updateWorld(id: string, body: UpdateWorldRequest): World {
+  const world = applyWorldUpdate(id, body);
+  // Everything but the name is a server.properties setting.
+  if (Object.entries(body).some(([key, value]) => key !== 'name' && value !== undefined)) configChanged({ worldId: id });
+  return world;
+}
+
+function applyWorldUpdate(id: string, body: UpdateWorldRequest): World {
   const entry = worlds.get(id);
   if (!entry) throw new Error(`no such world: ${id}`);
   const world = entry.world;
@@ -1461,6 +1475,14 @@ export function createProfile(request: CreateProfileRequest): Profile {
 }
 
 export function updateProfile(id: string, body: UpdateProfileRequest): Profile {
+  const profile = applyProfileUpdate(id, body);
+  // Name, description and restart policy apply without a restart.
+  const keys = ['softwareId', 'version', 'memory', 'cpuCores', 'javaArgs'] as const;
+  if (keys.some((key) => body[key] !== undefined)) configChanged({ profileId: id });
+  return profile;
+}
+
+function applyProfileUpdate(id: string, body: UpdateProfileRequest): Profile {
   const entry = profiles.get(id);
   if (!entry) throw new Error(`no such profile: ${id}`);
   const profile = entry.profile;
@@ -1537,6 +1559,12 @@ export function getProfileProperties(id: string): { path: string; updatedAt: str
 }
 
 export function saveProfileProperties(id: string, changes: Record<string, string>): { path: string; updatedAt: string; fields: PropertyField[] } {
+  const file = applyProfileProperties(id, changes);
+  configChanged({ profileId: id });
+  return file;
+}
+
+function applyProfileProperties(id: string, changes: Record<string, string>): { path: string; updatedAt: string; fields: PropertyField[] } {
   const entry = profiles.get(id);
   if (!entry) throw new Error(`no such profile: ${id}`);
   // Same ownership rules as the backend (`properties::validate_profile_changes`).
@@ -1580,16 +1608,35 @@ export const getContentVersions = (id: string, provider: ContentSource, project:
   demoContent.versions(profileOf(id), provider, project);
 export const planContent = (id: string, body: ContentPlanRequest): InstallPlan =>
   demoContent.plan(profileOf(id), body.items);
-export const applyContent = (id: string, items: ContentRef[]): ContentIndex => demoContent.apply(profileOf(id), items);
+/** Mirrors `supervisor::config_changed`: running servers made of it need a restart. */
+function configChanged(scope: { profileId: string } | { worldId: string }): void {
+  for (const { instance } of instances.values()) {
+    if (instance.state !== 'running' && instance.state !== 'starting') continue;
+    const matches = 'profileId' in scope ? instance.profileId === scope.profileId : instance.worldId === scope.worldId;
+    if (matches) instance.restartRequired = true;
+  }
+}
+
+/** Runs a lockfile change, then marks servers using the configuration. */
+function contentChange(id: string, change: () => ContentIndex): ContentIndex {
+  const index = change();
+  configChanged({ profileId: id });
+  return index;
+}
+
+export const applyContent = (id: string, items: ContentRef[]): ContentIndex =>
+  contentChange(id, () => demoContent.apply(profileOf(id), items));
 export const setContentEnabled = (id: string, entry: string, enabled: boolean): ContentIndex =>
-  demoContent.setEnabled(profileOf(id), entry, enabled);
-export const removeContent = (id: string, entry: string): ContentIndex => demoContent.remove(profileOf(id), entry);
-export const updateContent = (id: string, entry: string): ContentIndex => demoContent.update(profileOf(id), entry);
+  contentChange(id, () => demoContent.setEnabled(profileOf(id), entry, enabled));
+export const removeContent = (id: string, entry: string): ContentIndex =>
+  contentChange(id, () => demoContent.remove(profileOf(id), entry));
+export const updateContent = (id: string, entry: string): ContentIndex =>
+  contentChange(id, () => demoContent.update(profileOf(id), entry));
 export const checkContentUpdates = (id: string): ContentIndex => demoContent.checkUpdates(profileOf(id));
 export const uploadContent = (id: string, filename: string, size: number, text?: string): ContentIndex =>
-  demoContent.upload(profileOf(id), filename, size, text);
+  contentChange(id, () => demoContent.upload(profileOf(id), filename, size, text));
 export const provideContentFile = (id: string, entry: string, filename: string, text: string): ContentIndex =>
-  demoContent.provideFile(profileOf(id), entry, filename, text);
+  contentChange(id, () => demoContent.provideFile(profileOf(id), entry, filename, text));
 
 const demoJobs: Job[] = [];
 
@@ -1674,6 +1721,15 @@ export function createInstance(request: CreateInstanceRequest): Instance {
   const rconPort = claim(request.rconPort, 25575);
   const queryPort = request.queryPort !== undefined ? claim(request.queryPort, 25565) : null;
 
+  // The backend's check_world_compatible, before anything is created.
+  if (existingWorld) {
+    const target = existingProfile
+      ? existingProfile.profile
+      : { softwareId: request.newProfile!.softwareId, software: SOFTWARE_LABEL[request.newProfile!.softwareId], version: request.newProfile!.version };
+    const compat = checkCompat(existingWorld.world, target);
+    if (!compat.ok) throw new Error(compat.message);
+  }
+
   const worldId = existingWorld ? existingWorld.world.id : createWorld(request.newWorld!).id;
   const profileId = existingProfile ? existingProfile.profile.id : createProfile(request.newProfile!).id;
   const profile = profiles.get(profileId)!;
@@ -1698,6 +1754,8 @@ export function createInstance(request: CreateInstanceRequest): Instance {
     jobId: null,
     profile: { name: profile.profile.name, software: profile.profile.software, version: profile.profile.version },
     world: { name: world.world.name, folder: world.world.folder },
+    bannerVersion: null,
+    restartRequired: false,
   };
 
   const demoInstance: DemoInstance = {
@@ -1749,6 +1807,58 @@ export function updateInstance(id: string, body: UpdateInstanceRequest): Instanc
   applyAddress(instance);
   return instance;
 }
+
+/** Mirrors `PUT /instances/order`: named servers first, the rest after in their old order. */
+export function reorderInstances(ids: string[]): Instance[] {
+  if (new Set(ids).size !== ids.length) throw new Error('Each server can appear once.');
+  for (const id of ids) if (!instances.has(id)) throw new Error(`No instance with id \`${id}\`.`);
+  const entries = [...instances.entries()];
+  const ordered = [
+    ...ids.map((id) => entries.find(([key]) => key === id)!),
+    ...entries.filter(([key]) => !ids.includes(key)),
+  ];
+  instances.clear();
+  for (const [key, value] of ordered) instances.set(key, value);
+  return getInstances();
+}
+
+/* -------------------------------- banners ------------------------------ */
+// Mirrors api/instances.rs: PNG, JPEG or WebP by their first bytes, up to 5 MB.
+
+const BANNER_LIMIT = 5 << 20;
+const banners = new Map<string, string>();
+
+function sniffImage(bytes: Uint8Array): string | null {
+  const starts = (...prefix: number[]) => prefix.every((byte, index) => bytes[index] === byte);
+  if (starts(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return 'image/png';
+  if (starts(0xff, 0xd8, 0xff)) return 'image/jpeg';
+  const text = (from: number, to: number) => String.fromCharCode(...bytes.slice(from, to));
+  if (bytes.length >= 12 && text(0, 4) === 'RIFF' && text(8, 12) === 'WEBP') return 'image/webp';
+  return null;
+}
+
+export function setInstanceBanner(id: string, bytes: Uint8Array): Instance {
+  const instance = getInstance(id);
+  if (bytes.length > BANNER_LIMIT) throw new Error('That image is too large. Banners can be up to 5 MB.');
+  const type = sniffImage(bytes);
+  if (!type) throw new Error('Banners must be PNG, JPEG or WebP images.');
+  const previous = banners.get(id);
+  if (previous) URL.revokeObjectURL(previous);
+  banners.set(id, URL.createObjectURL(new Blob([bytes.slice().buffer as ArrayBuffer], { type })));
+  instance.bannerVersion = String(Date.now());
+  return instance;
+}
+
+export function removeInstanceBanner(id: string): Instance {
+  const instance = getInstance(id);
+  const previous = banners.get(id);
+  if (previous) URL.revokeObjectURL(previous);
+  banners.delete(id);
+  instance.bannerVersion = null;
+  return instance;
+}
+
+export const instanceBannerUrl = (id: string): string | null => banners.get(id) ?? null;
 
 /* ------------------------------- addresses ----------------------------- */
 // The backend's dns.rs: an address name is one DNS label, unique across the
@@ -1822,6 +1932,7 @@ export function deleteInstance(id: string): void {
     world.world.updatedAt = iso();
   }
   const profile = profiles.get(entry.instance.profileId);
+  if (banners.has(id)) removeInstanceBanner(id);
   instances.delete(id);
   if (profile) profile.profile.instanceCount = countInstancesUsingProfile(entry.instance.profileId);
 }
@@ -1837,6 +1948,11 @@ export function switchInstanceWorld(id: string, worldId: string): Instance {
   if (!target) throw new Error(`no such world: ${worldId}`);
   if (target.world.attachedInstanceId && target.world.attachedInstanceId !== id) {
     throw new Error(`world "${target.world.name}" is already attached to ${target.world.attachedInstanceId}`);
+  }
+  const pairedProfile = profiles.get(entry.instance.profileId);
+  if (pairedProfile) {
+    const compat = checkCompat(target.world, pairedProfile.profile);
+    if (!compat.ok) throw new Error(compat.message);
   }
 
   const previous = worlds.get(entry.instance.worldId);
@@ -1875,6 +1991,11 @@ export function postAction(id: string, action: ServerAction): Instance {
 
   if (action === 'start') {
     if (entry.instance.state === 'running') return entry.instance;
+    entry.instance.restartRequired = false;
+    if (world && profile) {
+      const compat = checkCompat(world.world, profile.profile);
+      if (!compat.ok) throw new Error(compat.message);
+    }
     entry.instance.state = 'starting';
     entry.status.state = 'starting';
     push(entry, 'INFO', `[Lodestone] Starting container lodestone-${id}`, 'lodestone');
@@ -1891,7 +2012,12 @@ export function postAction(id: string, action: ServerAction): Instance {
       entry.status.cpuPercent = 44;
       entry.status.container.healthy = true;
       if (world) {
+        // record_world + refresh_level: generated, in this software's layout,
+        // saved by this version.
+        if (!world.world.generated && profile) world.world.layout = profile.profile.softwareId === 'paper' ? 'bukkit' : 'vanilla';
+        else if (profile?.profile.softwareId === 'paper') world.world.layout = 'bukkit';
         world.world.generated = true;
+        world.world.savedWith = version;
         world.status.day = Math.max(1, world.status.day ?? 0);
         world.status.timeOfDay = '06:00';
         world.status.lastPlayedAt = iso();
@@ -1917,6 +2043,7 @@ export function postAction(id: string, action: ServerAction): Instance {
     entry.status.state = 'stopping';
     STOP_LINES.forEach((line, index) => setTimeout(() => push(entry, line.level, line.message), 250 * (index + 1)));
     transition(entry, 'starting', 250 * (STOP_LINES.length + 1), () => {
+      entry.instance.restartRequired = false;
       push(entry, 'INFO', '[Lodestone] Restarting container', 'lodestone');
       startupLines(version, image, folder).forEach((line, index) =>
         setTimeout(() => push(entry, line.level, line.message), 250 * (index + 1)),
@@ -1943,12 +2070,19 @@ export function getConsole(id: string, tail = 500): ConsoleLine[] {
   return entry.console.slice(-tail);
 }
 
-export function subscribeConsole(id: string, listener: (line: ConsoleLine) => void): () => void {
+/** Like the backend's stream: replays what came after `after` (or the last 500), then follows. */
+export function subscribeConsole(id: string, listener: (line: ConsoleLine) => void, after?: number): () => void {
   const entry = instances.get(id);
   if (!entry) return () => undefined;
+  const backlog = after == null ? entry.console.slice(-500) : entry.console.filter((line) => line.seq > after);
+  let open = true;
+  queueMicrotask(() => {
+    if (open) backlog.forEach(listener);
+  });
   entry.listeners.add(listener);
   if (entry.instance.state === 'running') startTicker(entry);
   return () => {
+    open = false;
     entry.listeners.delete(listener);
     if (entry.listeners.size === 0) stopTicker(entry);
   };
@@ -2108,6 +2242,7 @@ export function sendCommand(id: string, command: string): ConsoleLine[] {
 
   const echo: ConsoleLine = {
     id: uid('line'),
+    seq: nextSeq(),
     ts: Date.now(),
     level: 'INFO',
     message: `Console issued server command: ${trimmed}`,
@@ -2119,6 +2254,7 @@ export function sendCommand(id: string, command: string): ConsoleLine[] {
   const responses = commandResponse(entry, trimmed).map((response) => {
     const line: ConsoleLine = {
       id: uid('line'),
+      seq: nextSeq(),
       ts: Date.now() + 1,
       level: response.level,
       message: response.message,

@@ -7,6 +7,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use axum::Router;
+use futures::StreamExt;
 use http_body_util::BodyExt;
 use lodestone::{build_state, router, AppState, Config};
 use serde_json::{json, Value};
@@ -338,6 +339,101 @@ async fn lifecycle_console_and_players() {
 }
 
 #[tokio::test]
+async fn players_follow_the_servers_list() {
+    let app = TestApp::with(|config| config.sample_interval = Duration::from_millis(25)).await;
+    let instance = app.create_instance(json!({ "start": true })).await;
+    let id = instance["id"].as_str().unwrap().to_owned();
+    app.wait_state(&id, "running").await;
+
+    // No "joined the game" line: only polling `list` can notice.
+    app.post(&format!("/instances/{id}/console"), json!({ "command": "lodestone:join-quietly Alex" })).await;
+    app.wait_until("Alex online", |instance| instance["players"]["online"] == 1, &format!("/instances/{id}")).await;
+    let players = app.get(&format!("/instances/{id}/players")).await;
+    assert!(players["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|player| player["name"] == "Alex" && player["online"] == true));
+
+    app.post(&format!("/instances/{id}/console"), json!({ "command": "lodestone:leave Alex" })).await;
+    app.wait_until("Alex gone", |instance| instance["players"]["online"] == 0, &format!("/instances/{id}")).await;
+}
+
+#[tokio::test]
+async fn console_replays_what_a_client_missed() {
+    let app = TestApp::new().await;
+    let instance = app.create_instance(json!({ "start": true })).await;
+    let id = instance["id"].as_str().unwrap().to_owned();
+    app.wait_state(&id, "running").await;
+
+    let lines = app.get(&format!("/instances/{id}/console?tail=2000")).await;
+    let lines = lines.as_array().unwrap();
+    let seqs: Vec<u64> = lines.iter().map(|line| line["seq"].as_u64().unwrap()).collect();
+    assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "seq increases: {seqs:?}");
+
+    // `after` replays only what came later; ids are the seqs.
+    let after = seqs[seqs.len() - 3];
+    let backlog = app.state.instances.slot(&id).console_since(Some(after), 500);
+    assert_eq!(backlog.len(), 2);
+    assert!(backlog.iter().all(|line| line.seq > after));
+
+    let request = Request::builder()
+        .uri(format!("/api/v1/instances/{id}/console/stream?after={after}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let mut text = String::new();
+    while text.matches("event: console").count() < 2 {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), body.next()).await.unwrap().unwrap().unwrap();
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(text.contains(&format!("id: {}", seqs[seqs.len() - 1])), "{text}");
+    assert!(!text.contains(&format!("id: {after}\n")), "{text}");
+}
+
+#[tokio::test]
+async fn servers_can_be_reordered() {
+    let app = TestApp::new().await;
+    let mut ids = Vec::new();
+    for index in 0..3 {
+        let instance = app
+            .create_instance(json!({
+                "name": format!("server-{index}"),
+                "newWorld": world_spec(&format!("World {index}")),
+                "rconPort": free_port(),
+            }))
+            .await;
+        ids.push(instance["id"].as_str().unwrap().to_owned());
+    }
+    let order = |list: &Value| -> Vec<String> {
+        list.as_array().unwrap().iter().map(|entry| entry["id"].as_str().unwrap().to_owned()).collect()
+    };
+    assert_eq!(order(&app.get("/instances").await), ids, "creation order by default");
+
+    // Only the first two are named; the rest follow in their old order.
+    let (status, list) =
+        app.call(Method::PUT, "/instances/order", Some(json!({ "ids": [ids[2].clone(), ids[0].clone()] }))).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let expected = vec![ids[2].clone(), ids[0].clone(), ids[1].clone()];
+    assert_eq!(order(&list), expected);
+    assert_eq!(order(&app.get("/instances").await), expected);
+
+    // New servers go to the bottom.
+    let newest = app
+        .create_instance(json!({ "name": "server-new", "newWorld": world_spec("World new"), "rconPort": free_port() }))
+        .await;
+    assert_eq!(order(&app.get("/instances").await).last().unwrap(), newest["id"].as_str().unwrap());
+
+    let (status, _) =
+        app.call(Method::PUT, "/instances/order", Some(json!({ "ids": [ids[0].clone(), ids[0].clone()] }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = app.call(Method::PUT, "/instances/order", Some(json!({ "ids": ["nope"] }))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn commands_need_a_running_server() {
     let app = TestApp::new().await;
     let instance = app.create_instance(json!({})).await;
@@ -504,6 +600,41 @@ async fn backup_schedule_validates_and_runs() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(index["schedule"]["enabled"], true);
     assert!(index["schedule"]["nextRunAt"].is_string());
+}
+
+#[tokio::test]
+async fn config_changes_ask_running_servers_to_restart() {
+    let app = TestApp::new().await;
+    let instance = app.create_instance(json!({ "start": true })).await;
+    let id = instance["id"].as_str().unwrap().to_owned();
+    let running = app.wait_state(&id, "running").await;
+    assert_eq!(running["restartRequired"], false);
+
+    // Renaming applies at once; it needs no restart.
+    let profile_path = format!("/profiles/{}", instance["profileId"].as_str().unwrap());
+    app.call(Method::PATCH, &profile_path, Some(json!({ "name": "Renamed" }))).await;
+    assert_eq!(app.get(&format!("/instances/{id}")).await["restartRequired"], false);
+
+    // A server.properties change does.
+    let (status, _) = app
+        .call(Method::PUT, &format!("{profile_path}/properties"), Some(json!({ "changes": { "motd": "Hello" } })))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(app.get(&format!("/instances/{id}")).await["restartRequired"], true);
+
+    // Restarting picks the change up.
+    app.post(&format!("/instances/{id}/actions"), json!({ "action": "restart" })).await;
+    app.wait_until(
+        "restarted",
+        |instance| instance["state"] == "running" && instance["restartRequired"] == false,
+        &format!("/instances/{id}"),
+    )
+    .await;
+
+    // World settings count too.
+    let world_path = format!("/worlds/{}", instance["worldId"].as_str().unwrap());
+    app.call(Method::PATCH, &world_path, Some(json!({ "difficulty": "hard" }))).await;
+    assert_eq!(app.get(&format!("/instances/{id}")).await["restartRequired"], true);
 }
 
 #[tokio::test]

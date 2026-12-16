@@ -50,6 +50,11 @@ impl Paths {
         self.root.join("instances").join(instance_id)
     }
 
+    /// A server's uploaded banner image (raw bytes; the type is sniffed).
+    pub fn banner(&self, instance_id: &str) -> PathBuf {
+        self.root.join("banners").join(instance_id)
+    }
+
     pub fn backups(&self, world_id: &str) -> PathBuf {
         self.root.join("backups").join(world_id)
     }
@@ -64,7 +69,7 @@ impl Paths {
     }
 
     pub fn ensure(&self) -> std::io::Result<()> {
-        for dir in ["cache/blobs", "cache/installs", "worlds", "profiles", "instances", "backups", "tmp"] {
+        for dir in ["cache/blobs", "cache/installs", "worlds", "profiles", "instances", "backups", "banners", "tmp"] {
             std::fs::create_dir_all(self.root.join(dir))?;
         }
         Ok(())

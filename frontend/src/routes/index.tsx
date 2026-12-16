@@ -22,7 +22,6 @@ import { createFileRoute, useNavigate } from '@tanstack/react-router';
 import { TriangleAlert } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import Plus from '@/assets/icons/plus.svg?react';
-import backgroundImg from '@/assets/wallpaper/wallpaper_minecraft_pc_bundle_2560x1440.png';
 
 import { detectMode, getMode, isBackendReachable, onModeChange } from '#/api/client';
 import {
@@ -37,6 +36,7 @@ import {
 import type { ApiMode, Instance } from '#/api/types';
 import { CreateInstanceDialog } from '#/components/create-instance-dialog';
 import { LaunchWorldDialog } from '#/components/launch-world-dialog';
+import { ServerConfigNotice } from '#/components/server-config-notice';
 import { LocationHeader } from '#/components/location-header';
 import type { Crumb } from '#/components/location-header';
 import {
@@ -46,7 +46,7 @@ import {
   SECTION_LABEL,
   isPage,
 } from '#/components/server-navigation';
-import type { Page, Section } from '#/components/server-navigation';
+import type { Page, PageTab, Section } from '#/components/server-navigation';
 import { BevelButton, ServerHero } from '#/components/server-hero';
 import { AllBackupsPage } from '#/routes/-pages/all-backups';
 import { AppSettingsPage } from '#/routes/-pages/app-settings';
@@ -138,6 +138,7 @@ function Home() {
   const [createOpen, setCreateOpen] = useState(false);
   const [launchOpen, setLaunchOpen] = useState(false);
   const [launchWorldId, setLaunchWorldId] = useState<string | undefined>(undefined);
+  const [launchProfileId, setLaunchProfileId] = useState<string | undefined>(undefined);
   const [pendingDeleteServer, setPendingDeleteServer] = useState<Instance | null>(null);
   const removeInstance = useDeleteInstance();
 
@@ -188,9 +189,10 @@ function Home() {
   const openSettingsPage = () => openDirectory('app-settings');
   const selectPage = (page: Page) => go({ section, assetId: location.assetId, page });
 
-  /** Open the launch flow, optionally seeded with a world to use. */
-  const launchWorld = (worldId?: string) => {
+  /** Open the launch flow, optionally seeded with a world and/or a configuration to use. */
+  const launchWorld = (worldId?: string, profileId?: string) => {
     setLaunchWorldId(worldId);
+    setLaunchProfileId(profileId);
     setLaunchOpen(true);
   };
 
@@ -220,7 +222,13 @@ function Home() {
     go({ section: 'directory', page: 'worlds' }, true);
   }, [worlds.isLoading, search.world, worldId]);
 
-  const pages = pagesOf(section);
+  const instanceProfile = profileList.find((entry) => entry.id === instance?.profileId);
+  // On a server, the content tab says what its software loads, and vanilla has none.
+  const pages: readonly PageTab[] = pagesOf(section).flatMap((entry): PageTab[] => {
+    if (entry.id !== 'server-mods') return [entry];
+    if (instanceProfile?.softwareId === 'vanilla') return [];
+    return [{ ...entry, label: instanceProfile?.softwareId === 'paper' ? 'Plugins' : 'Mods' }];
+  });
   const ribbonLabel =
     section === 'directory'
       ? (pages.find((entry) => entry.id === activePage)?.label ?? 'Directory')
@@ -271,7 +279,6 @@ function Home() {
                       instance={instance}
                       status={status.data}
                       busy={action.isPending}
-                      backgroundImage={backgroundImg}
                       onStart={() => action.mutate('start')}
                       onStop={() => action.mutate('stop')}
                       onRestart={() => action.mutate('restart')}
@@ -296,6 +303,20 @@ function Home() {
                       <ConsolePage instanceId={instanceId} />
                     ) : activePage === 'players' ? (
                       <PlayersPage instanceId={instanceId} />
+                    ) : activePage === 'server-gameplay' ? (
+                      <>
+                        <ServerConfigNotice instance={instance} scope='world' onOpen={() => selectWorld(instance.worldId)} />
+                        <WorldDetailPage worldId={instance.worldId} page='gameplay' onOpenInstance={selectInstance} />
+                      </>
+                    ) : activePage === 'server-settings' || activePage === 'server-mods' || activePage === 'server-properties' ? (
+                      <>
+                        <ServerConfigNotice instance={instance} scope='profile' onOpen={() => selectProfile(instance.profileId)} />
+                        <ProfileDetailPage
+                          profileId={instance.profileId}
+                          page={activePage.replace('server-', '')}
+                          onOpenInstance={selectInstance}
+                        />
+                      </>
                     ) : (
                       <DashboardPage
                         instanceId={instanceId}
@@ -338,7 +359,7 @@ function Home() {
                         profileId={profile.id}
                         page={activePage}
                         onOpenInstance={selectInstance}
-                        onLaunch={() => launchWorld()}
+                        onLaunch={() => launchWorld(undefined, profile.id)}
                       />
                     ) : (
                       <Loading />
@@ -353,7 +374,7 @@ function Home() {
                     <WorldsPage
                       onOpenWorld={selectWorld}
                       onOpenInstance={selectInstance}
-                      onLaunchWorld={launchWorld}
+                      onLaunchWorld={(id) => launchWorld(id)}
                     />
                   )}
                 </>
@@ -371,10 +392,14 @@ function Home() {
           open={launchOpen}
           onOpenChange={(next) => {
             setLaunchOpen(next);
-            if (!next) setLaunchWorldId(undefined);
+            if (!next) {
+              setLaunchWorldId(undefined);
+              setLaunchProfileId(undefined);
+            }
           }}
           worldId={launchWorldId}
-          onLaunched={(id) => selectInstance(id)}
+          profileId={launchProfileId}
+          onLaunched={(id) => go({ section: 'instance', assetId: id, page: 'console' })}
         />
         <AlertDialog
           open={pendingDeleteServer !== null}

@@ -203,10 +203,13 @@ impl Store {
     /* ----------------------------- instances ---------------------------- */
 
     pub async fn list_instances(&self, owner: Option<&str>) -> AppResult<Vec<InstanceRecord>> {
-        let rows = sqlx::query("SELECT data FROM instances WHERE ?1 IS NULL OR owner_id = ?1 ORDER BY created_at")
-            .bind(owner)
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(
+            "SELECT data FROM instances WHERE ?1 IS NULL OR owner_id = ?1 \
+             ORDER BY position IS NULL, position, created_at",
+        )
+        .bind(owner)
+        .fetch_all(&self.pool)
+        .await?;
         rows.iter().map(|row| decode(row.get::<&str, _>("data"))).collect()
     }
 
@@ -230,6 +233,21 @@ impl Store {
                 .execute(&self.pool)
                 .await;
         map_instance_unique(result, record)?;
+        Ok(())
+    }
+
+    /// Puts instances in the given order (first = top). Ids are the caller's
+    /// own, already checked.
+    pub async fn reorder_instances(&self, ids: &[String]) -> AppResult<()> {
+        let mut tx = self.pool.begin().await?;
+        for (position, id) in ids.iter().enumerate() {
+            sqlx::query("UPDATE instances SET position = ? WHERE id = ?")
+                .bind(position as i64)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -267,8 +285,8 @@ impl Store {
                 .await?;
         }
         let result = sqlx::query(
-            "INSERT INTO instances (id, profile_id, world_id, data, created_at, owner_id, hostname) \
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO instances (id, profile_id, world_id, data, created_at, owner_id, hostname, position) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(position), -1) + 1 FROM instances WHERE owner_id = ?))",
         )
         .bind(&instance.id)
         .bind(&instance.profile_id)
@@ -277,6 +295,8 @@ impl Store {
         .bind(&instance.created_at)
         .bind(owner)
         .bind(&instance.hostname)
+        // New servers go to the bottom of their owner's list.
+        .bind(owner)
         .execute(&mut *tx)
         .await;
         map_instance_unique(result, instance)?;

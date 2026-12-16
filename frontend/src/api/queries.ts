@@ -19,6 +19,7 @@ import {
 } from '@tanstack/react-query';
 import * as api from './client';
 import type {
+  ConsoleLine,
   Backup,
   BackupIndex,
   CreateInstanceRequest,
@@ -73,7 +74,8 @@ export const keys = {
   instance: (id: string) => ['instances', id] as const,
   instanceStatus: (id: string) => ['instances', id, 'status'] as const,
   instancePlayers: (id: string) => ['instances', id, 'players'] as const,
-  console: (id: string) => ['instances', id, 'console'] as const,
+  // Not under `instances`: instance events must not wipe the console.
+  console: (id: string) => ['console', id] as const,
 
   backups: ['backups'] as const,
   jobs: ['jobs'] as const,
@@ -482,6 +484,41 @@ export function useUpdateInstance(instanceId: string): UseMutationResult<Instanc
   });
 }
 
+/** Reorders the sidebar's servers; the list moves at once and settles on the server's answer. */
+export function useReorderInstances(): UseMutationResult<Instance[], Error, string[], { previous?: Instance[] }> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (ids: string[]) => api.reorderInstances(ids),
+    onMutate: async (ids) => {
+      await queryClient.cancelQueries({ queryKey: keys.instances, exact: true });
+      const previous = queryClient.getQueryData<Instance[]>(keys.instances);
+      if (previous) {
+        const byId = new Map(previous.map((instance) => [instance.id, instance]));
+        const ordered = ids.flatMap((id) => (byId.has(id) ? [byId.get(id)!] : []));
+        queryClient.setQueryData(keys.instances, [...ordered, ...previous.filter((instance) => !ids.includes(instance.id))]);
+      }
+      return { previous };
+    },
+    onError: (_error, _ids, context) => {
+      if (context?.previous) queryClient.setQueryData(keys.instances, context.previous);
+    },
+    onSuccess: (data) => queryClient.setQueryData(keys.instances, data),
+  });
+}
+
+/** Uploads a banner image (`File`), or goes back to the generated one (`null`). */
+export function useInstanceBanner(instanceId: string): UseMutationResult<Instance, Error, File | null> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (file: File | null) =>
+      file ? api.uploadInstanceBanner(instanceId, file) : api.removeInstanceBanner(instanceId),
+    onSuccess: (data) => {
+      queryClient.setQueryData(keys.instance(instanceId), data);
+      void queryClient.invalidateQueries({ queryKey: keys.instances });
+    },
+  });
+}
+
 export function useDeleteInstance(): UseMutationResult<void, Error, string> {
   const queryClient = useQueryClient();
   return useMutation({
@@ -522,13 +559,78 @@ export function useInstanceAction(instanceId: string): UseMutationResult<Instanc
 
 /* ------------------------------- console ------------------------------- */
 
-export function useConsoleTail(instanceId: string): UseQueryResult<Awaited<ReturnType<typeof api.getConsole>>> {
-  return useQuery({
+const CONSOLE_LIMIT = 2000;
+
+/** Appends lines newer than the last one held, keeping the newest `CONSOLE_LIMIT`. */
+function mergeConsole(previous: ConsoleLine[], incoming: ConsoleLine[]): ConsoleLine[] {
+  let last = previous.at(-1)?.seq ?? -1;
+  const fresh: ConsoleLine[] = [];
+  for (const line of [...incoming].sort((a, b) => a.seq - b.seq)) {
+    if (line.seq > last) {
+      fresh.push(line);
+      last = line.seq;
+    }
+  }
+  if (!fresh.length) return previous;
+  return [...previous, ...fresh].slice(-CONSOLE_LIMIT);
+}
+
+/**
+ * The server's console, kept in the query cache so it survives navigating
+ * away and back. One stream per mounted console; on (re)connect it asks the
+ * backend for what came after the last line held, so nothing is lost.
+ */
+export function useConsole(instanceId: string): { lines: ConsoleLine[]; connected: boolean } {
+  const queryClient = useQueryClient();
+  const [mode, setMode] = useState(api.getMode());
+  const [connected, setConnected] = useState(false);
+  useEffect(() => {
+    const unsubscribe = api.onModeChange(setMode);
+    return () => void unsubscribe();
+  }, []);
+  const { data: lines } = useQuery({
     queryKey: keys.console(instanceId),
-    queryFn: () => api.getConsole(instanceId, 500),
-    refetchOnWindowFocus: false,
+    queryFn: () => queryClient.getQueryData<ConsoleLine[]>(keys.console(instanceId)) ?? [],
+    initialData: [] as ConsoleLine[],
     staleTime: Infinity,
+    gcTime: 30 * 60_000,
+    enabled: !!instanceId,
   });
+
+  useEffect(() => {
+    if (!instanceId) return;
+    const key = keys.console(instanceId);
+    let pending: ConsoleLine[] = [];
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    // Batch, so a 500-line replay is one render rather than 500.
+    const flush = () => {
+      timer = null;
+      const batch = pending;
+      pending = [];
+      queryClient.setQueryData<ConsoleLine[]>(key, (previous = []) => mergeConsole(previous, batch));
+    };
+    const after = queryClient.getQueryData<ConsoleLine[]>(key)?.at(-1)?.seq;
+    const unsubscribe = api.subscribeConsole(
+      instanceId,
+      {
+        onLine: (line) => {
+          pending.push(line);
+          timer ??= setTimeout(flush, 40);
+        },
+        onOpen: () => setConnected(true),
+        onError: () => setConnected(false),
+      },
+      after,
+    );
+    return () => {
+      unsubscribe();
+      if (timer) clearTimeout(timer);
+      if (pending.length) flush();
+      setConnected(false);
+    };
+  }, [instanceId, mode, queryClient]);
+
+  return { lines, connected };
 }
 
 export function useSendCommand(

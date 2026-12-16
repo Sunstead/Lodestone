@@ -12,6 +12,7 @@ import {
   FieldGroup,
   FieldLabel,
 } from '@sunstead/ui/components/field';
+import { Checkbox } from '@sunstead/ui/components/checkbox';
 import { Input } from '@sunstead/ui/components/input';
 import {
   Select,
@@ -38,6 +39,7 @@ import type {
   ServerSoftwareId,
 } from '#/api/types';
 import { BevelButton } from '#/components/server-hero';
+import { checkCompat, type Compat } from '#/lib/compat';
 import { formatBytes } from '#/lib/format';
 import {
   Box,
@@ -89,6 +91,7 @@ export function CreateInstanceDialog({
 
   const [worldId, setWorldId] = useState('');
   const [profileId, setProfileId] = useState('');
+  const [startNow, setStartNow] = useState(true);
   // `null` = let the backend pick a free port.
   const [minecraftPort, setMinecraftPort] = useState<number | null>(null);
   const [rconPort, setRconPort] = useState<number | null>(null);
@@ -129,6 +132,7 @@ export function CreateInstanceDialog({
     setRconPort(null);
     setQueryPort(null);
     setHostname('');
+    setStartNow(true);
     setWorldDraft((previous) => ({ ...previous, name: '' }));
     setProfileDraft((previous) => ({ ...previous, name: '' }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -141,7 +145,15 @@ export function CreateInstanceDialog({
 
   const busy = createInstance.isPending;
 
+  const pairedWorld = worldMode === 'existing' ? freeWorlds.find((world) => world.id === worldId) : undefined;
+  const pairedProfile =
+    profileMode === 'existing'
+      ? freeProfiles.find((profile) => profile.id === profileId)
+      : { softwareId: profileDraft.softwareId, software: selectedSoftware?.label ?? profileDraft.softwareId, version: profileDraft.version };
+  const compat = pairedWorld && pairedProfile ? checkCompat(pairedWorld, pairedProfile) : null;
+
   const canSubmit =
+    compat?.ok !== false &&
     name.trim().length > 0 &&
     (worldMode === 'existing' ? worldId !== '' : worldDraft.name.trim().length > 0) &&
     (profileMode === 'existing' ? profileId !== '' : profileDraft.name.trim().length > 0);
@@ -166,6 +178,7 @@ export function CreateInstanceDialog({
       ...(rconPort !== null ? { rconPort } : {}),
       ...(queryPort !== null ? { queryPort } : {}),
       ...(hostname.trim() ? { hostname: hostname.trim() } : {}),
+      start: startNow,
     };
 
     createInstance.mutate(body, {
@@ -338,7 +351,7 @@ export function CreateInstanceDialog({
                 onValueChange={(value) => value !== null && setProfileId(value)}
               >
                 <SelectTrigger className='w-full'>
-                  <SelectValue placeholder='Pick a free configuration' />
+                  <SelectValue placeholder='Pick a configuration' />
                 </SelectTrigger>
                 <SelectContent>
                   {freeProfiles.map((profile) => (
@@ -502,12 +515,12 @@ export function CreateInstanceDialog({
             </Field>
           </FieldGroup>
 
-          {worldMode === 'existing' && worldId ? (
-            <CompatibilityNote
-              worldLevelType={freeWorlds.find((world) => world.id === worldId)?.levelType}
-              profileVersion={freeProfiles.find((profile) => profile.id === profileId)?.version}
-            />
-          ) : null}
+          {compat ? <CompatibilityNote compat={compat} /> : null}
+
+          <label className='flex items-center gap-2 text-sm'>
+            <Checkbox checked={startNow} onCheckedChange={(checked) => setStartNow(checked === true)} />
+            Start the server once it's created
+          </label>
         </div>
 
         {createInstance.error ? (
@@ -589,23 +602,28 @@ function AssetPicker({
   );
 }
 
-function CompatibilityNote({
-  worldLevelType,
-  profileVersion,
-}: {
-  worldLevelType?: string;
-  profileVersion?: string;
-}) {
+/** The backend's world/configuration rules, shown before submitting. */
+function CompatibilityNote({ compat }: { compat: Compat }) {
+  if (!compat.ok) {
+    return (
+      <div role='alert' className='flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm'>
+        <TriangleAlert className='mt-0.5 size-4 shrink-0 text-destructive' />
+        <p>{compat.message}</p>
+      </div>
+    );
+  }
+  if (compat.warning) {
+    return (
+      <div className='flex items-start gap-2 rounded-md border border-yellow-500/40 bg-yellow-500/10 p-3 text-sm'>
+        <TriangleAlert className='mt-0.5 size-4 shrink-0 text-yellow-500' />
+        <p className='text-xs text-muted-foreground'>{compat.warning}</p>
+      </div>
+    );
+  }
   return (
     <div className='flex items-start gap-2 rounded-md border bg-muted/40 p-3 text-sm'>
       <Check className='mt-0.5 size-4 shrink-0 text-main' />
-      <div className='min-w-0'>
-        <p className='font-medium'>Ready to pair</p>
-        <p className='text-xs text-muted-foreground'>
-          {worldLevelType ? `${worldLevelType.replace('minecraft:', '')} terrain` : 'world'}
-          {profileVersion ? ` · Java ${profileVersion}; Minecraft worlds are version-portable but always back up first.` : ''}
-        </p>
-      </div>
+      <p className='text-xs text-muted-foreground'>This world and configuration work together. Back up before big upgrades.</p>
     </div>
   );
 }

@@ -8,9 +8,18 @@ import {
 import { cn } from '@sunstead/ui/utils';
 import { ServerStateBadge } from '#/components/server-state';
 import { formatBytes, formatNumber, percent } from '#/lib/format';
-import { Box, Cpu, Layers, MemoryStick, Users } from 'lucide-react';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@sunstead/ui/components/dropdown-menu';
+import { Box, Cpu, ImageIcon, ImageUp, Layers, MemoryStick, RotateCcw, RotateCw, Users } from 'lucide-react';
+import { useRef } from 'react';
 import type { Instance, InstanceStatus } from '#/api/types';
-import { useActiveJob } from '#/api/queries';
+import { instanceBannerUrl } from '#/api/client';
+import { useActiveJob, useInstanceBanner } from '#/api/queries';
+import { GeneratedBanner } from '#/components/generated-banner';
 
 /**
  * Bevel button that carries the Lodestone/Minecraft look from the hero
@@ -69,7 +78,6 @@ export function ServerHero({
   status,
   playersOnline,
   busy,
-  backgroundImage,
   onStart,
   onStop,
   onRestart,
@@ -81,7 +89,6 @@ export function ServerHero({
   status?: InstanceStatus;
   playersOnline?: number;
   busy?: boolean;
-  backgroundImage: string;
   onStart: () => void;
   onStop: () => void;
   onRestart: () => void;
@@ -95,6 +102,9 @@ export function ServerHero({
   const running = state === 'running';
   const transitioning = state === 'starting' || state === 'stopping' || state === 'preparing';
   const job = useActiveJob(instance.id);
+  const banner = useInstanceBanner(instance.id);
+  const bannerUrl = instanceBannerUrl(instance);
+  const fileInput = useRef<HTMLInputElement | null>(null);
 
   const metrics = [
     {
@@ -131,49 +141,101 @@ export function ServerHero({
   ];
 
   return (
-    <header
-      className='relative flex w-full flex-col justify-end bg-cover bg-center'
-      style={{ backgroundImage: `url(${backgroundImage})` }}
-    >
-      <div
-        aria-hidden='true'
-        className='absolute inset-0 z-0 bg-linear-to-r from-black/45 via-background/10 to-black/45'
-      />
+    <header className='relative flex w-full flex-col justify-end overflow-hidden bg-neutral-900 text-white'>
+      {bannerUrl ? (
+        <img src={bannerUrl} alt='' aria-hidden='true' className='absolute inset-0 z-0 size-full object-cover' />
+      ) : (
+        <GeneratedBanner seed={instance.id} className='absolute inset-0 z-0 size-full' />
+      )}
+      {/* Pinned dark so the white text reads over any picture, in either theme. */}
+      <div aria-hidden='true' className='absolute inset-0 z-0 bg-linear-to-r from-black/55 via-black/15 to-black/45' />
+
+      <div className='absolute top-2 right-2 z-20'>
+        <input
+          ref={fileInput}
+          type='file'
+          accept='image/png,image/jpeg,image/webp'
+          className='hidden'
+          onChange={(event) => {
+            const file = event.target.files?.[0];
+            if (file) banner.mutate(file);
+            event.target.value = '';
+          }}
+        />
+        <DropdownMenu>
+          <DropdownMenuTrigger
+            render={
+              <Button
+                variant='ghost'
+                size='icon'
+                aria-label='Change banner'
+                title={banner.error?.message ?? 'Change banner'}
+                disabled={banner.isPending}
+                className='size-8 bg-black/30 text-white/80 ring-1 ring-white/15 backdrop-blur hover:bg-black/55! hover:text-white! aria-expanded:bg-black/55! aria-expanded:text-white!'
+              >
+                <ImageIcon />
+              </Button>
+            }
+          />
+          <DropdownMenuContent align='end' className='w-56'>
+            <DropdownMenuItem onClick={() => fileInput.current?.click()}>
+              <ImageUp />
+              Upload banner…
+            </DropdownMenuItem>
+            <DropdownMenuItem disabled={!bannerUrl} onClick={() => banner.mutate(null)}>
+              <RotateCcw />
+              Use generated banner
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
 
       <div className='relative z-10 flex flex-wrap items-center gap-4 p-4 py-10'>
         <div className='flex min-w-0 items-center gap-4'>
-          <Box aria-hidden='true' className='size-16 shrink-0 text-foreground drop-shadow-lg sm:size-24' />
+          <Box aria-hidden='true' className='size-16 shrink-0 text-white drop-shadow-lg sm:size-24' />
           <div className='min-w-0'>
             <div className='flex flex-wrap items-center gap-3'>
-              <h1 className='truncate text-3xl font-bold text-foreground text-shadow-lg sm:text-5xl'>{instance.name}</h1>
-              <ServerStateBadge state={state} className='bg-accent/60 text-foreground ring-1 ring-foreground/15 backdrop-blur-lg' />
+              <h1 className='truncate text-3xl font-bold text-white text-shadow-lg sm:text-5xl'>{instance.name}</h1>
+              <ServerStateBadge state={state} className='bg-black/40 text-white ring-1 ring-white/20 backdrop-blur-lg' />
+              {instance.restartRequired && running ? (
+                <button
+                  type='button'
+                  onClick={onRestart}
+                  disabled={busy}
+                  title='Configuration or world settings changed since this server started'
+                  className='flex items-center gap-1.5 rounded-sm bg-yellow-500/85 px-2 py-1 text-xs font-semibold text-black ring-1 ring-yellow-300/60 transition-colors hover:bg-yellow-400'
+                >
+                  <RotateCw aria-hidden='true' className='size-3.5' />
+                  Restart to apply changes
+                </button>
+              ) : null}
             </div>
             <div className='mt-2 flex flex-wrap items-center gap-2'>
               <button
                 type='button'
                 onClick={onOpenProfile}
-                className='flex items-center gap-1.5 rounded-sm bg-accent/50 px-2 py-1 text-sm font-semibold text-foreground text-shadow-lg ring-1 ring-foreground/15 backdrop-blur-lg transition-colors hover:bg-accent/70'
+                className='flex items-center gap-1.5 rounded-sm bg-black/40 px-2 py-1 text-sm font-semibold text-white text-shadow-lg ring-1 ring-white/20 backdrop-blur-lg transition-colors hover:bg-black/60'
                 title='Open this configuration'
               >
                 <Box aria-hidden='true' className='size-3.5' />
                 {instance.profile.name}
               </button>
-              <span aria-hidden='true' className='text-foreground/50'>
+              <span aria-hidden='true' className='text-white/60'>
                 ·
               </span>
               <button
                 type='button'
                 onClick={onOpenWorld}
-                className='flex items-center gap-1.5 rounded-sm bg-accent/50 px-2 py-1 text-sm font-semibold text-foreground text-shadow-lg ring-1 ring-foreground/15 backdrop-blur-lg transition-colors hover:bg-accent/70'
+                className='flex items-center gap-1.5 rounded-sm bg-black/40 px-2 py-1 text-sm font-semibold text-white text-shadow-lg ring-1 ring-white/20 backdrop-blur-lg transition-colors hover:bg-black/60'
                 title='Open this world'
               >
                 <Layers aria-hidden='true' className='size-3.5' />
                 {instance.world.name}
               </button>
-              <span className='text-sm font-semibold text-foreground/70 text-shadow-lg'>{instance.address}</span>
+              <span className='text-sm font-semibold text-white/80 text-shadow-lg'>{instance.address}</span>
             </div>
             {state === 'preparing' ? (
-              <p className='text-sm font-medium text-foreground text-shadow-lg' role='status'>
+              <p className='text-sm font-medium text-white text-shadow-lg' role='status'>
                 {job?.message ?? 'Preparing…'}
                 {job?.progress != null ? ` · ${Math.round(job.progress * 100)}%` : ''}
               </p>

@@ -10,12 +10,10 @@
   display: none;
 }
 
-@font-face {
-  font-family: 'MC';
-  src: url('./assets/fonts/MinecraftStandard.otf') format('opentype');
-  font-weight: 100 900;
-  font-style: normal;
-  font-display: swap;
+/* The light sidebar accent ships lighter than the sidebar itself, so hover
+   and active rows washed out. Keep it a step darker than --sidebar (0.931). */
+[data-theme='sunstead-light'] {
+  --sidebar-accent: oklch(0.885 0.002 286);
 }
 
 :root {
@@ -40,7 +38,6 @@
 
 @theme {
   --font-sans: 'Oxanium Variable', 'Inter', sans-serif;
-  --font-mc: 'MC', 'Inter', sans-serif;
 
   --color-main: #15911f;
   --color-gray: #808080;

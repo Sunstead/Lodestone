@@ -40,6 +40,21 @@ const CONSOLE_CAPACITY: usize = 2000;
 /// Crashes inside this window count towards a profile's crash threshold.
 const CRASH_WINDOW: Duration = Duration::from_secs(10 * 60);
 
+/// What a configuration change touched.
+#[derive(Debug, Clone, Copy)]
+pub enum ConfigScope<'a> {
+    Profile(&'a str),
+    World(&'a str),
+}
+
+/// Call after a change that servers only pick up when they (re)start:
+/// running ones made of it then show "restart to apply".
+pub fn config_changed(app: &AppState, scope: ConfigScope<'_>) {
+    for id in app.instances.config_changed(scope) {
+        app.events.changed(ResourceKind::Instances, Some(id));
+    }
+}
+
 /// One instance's live state. Created lazily; survives restarts of the
 /// server but not of Lodestone.
 pub struct Slot {
@@ -61,6 +76,12 @@ struct Live {
     rcon: Option<Arc<tokio::sync::Mutex<Rcon>>>,
     started_at: Option<DateTime<Utc>>,
     online: HashMap<String, Instant>,
+    /// The container a `sample` loop is running for, so there is only one.
+    sampling: Option<String>,
+    profile_id: String,
+    /// The configuration or world changed since this run started, in a way
+    /// only a restart picks up. Cleared by the next start.
+    restart_required: bool,
     last_error: Option<String>,
     job_id: Option<String>,
     stop_requested: bool,
@@ -82,6 +103,7 @@ struct Live {
 pub struct Snapshot {
     pub state: ServerState,
     pub online: u32,
+    pub restart_required: bool,
     pub last_error: Option<String>,
     pub job_id: Option<String>,
 }
@@ -98,7 +120,7 @@ impl InstanceManager {
             .unwrap()
             .entry(id.to_owned())
             .or_insert_with(|| {
-                let (console_tx, _) = broadcast::channel(512);
+                let (console_tx, _) = broadcast::channel(2048);
                 let (state_tx, _) = watch::channel(ServerState::Stopped);
                 Arc::new(Slot {
                     id: id.to_owned(),
@@ -107,7 +129,9 @@ impl InstanceManager {
                     console_tx,
                     state_tx,
                     op: tokio::sync::Mutex::new(()),
-                    seq: AtomicU64::new(0),
+                    // Starting from the clock keeps seq increasing across
+                    // Lodestone restarts, so a client's `after` stays valid.
+                    seq: AtomicU64::new(now_ms().max(0) as u64 * 1000),
                 })
             })
             .clone()
@@ -123,9 +147,32 @@ impl InstanceManager {
         Snapshot {
             state: slot.state(),
             online: live.online.len() as u32,
+            restart_required: live.restart_required,
             last_error: live.last_error.clone().or_else(|| stored_error.map(str::to_owned)),
             job_id: live.job_id.clone(),
         }
+    }
+
+    /// Marks active servers made of this configuration or world as needing a
+    /// restart to pick up a change; returns the ones newly marked.
+    pub fn config_changed(&self, scope: ConfigScope<'_>) -> Vec<String> {
+        let slots: Vec<Arc<Slot>> = self.slots.lock().unwrap().values().cloned().collect();
+        let mut marked = Vec::new();
+        for slot in slots {
+            if !slot.state().is_active() {
+                continue;
+            }
+            let mut live = slot.live.lock().unwrap();
+            let matches = match scope {
+                ConfigScope::Profile(id) => live.profile_id == id,
+                ConfigScope::World(id) => live.world_id == id,
+            };
+            if matches && !live.restart_required {
+                live.restart_required = true;
+                marked.push(slot.id.clone());
+            }
+        }
+        marked
     }
 
     pub fn online_players(&self, id: &str) -> Vec<String> {
@@ -155,10 +202,18 @@ impl Slot {
         console.iter().skip(console.len().saturating_sub(tail)).cloned().collect()
     }
 
+    /// Lines after `after` (all the buffer still holds), or the last `tail`.
+    pub fn console_since(&self, after: Option<u64>, tail: usize) -> Vec<ConsoleLine> {
+        match after {
+            Some(after) => self.console.lock().unwrap().iter().filter(|line| line.seq > after).cloned().collect(),
+            None => self.console_tail(tail),
+        }
+    }
+
     fn push(&self, level: LogLevel, source: ConsoleSource, message: impl Into<String>) -> ConsoleLine {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let ts = now_ms();
-        let line = ConsoleLine { id: format!("{ts}-{seq}"), ts, level, message: message.into(), source };
+        let line = ConsoleLine { id: format!("{ts}-{seq}"), seq, ts, level, message: message.into(), source };
         {
             let mut console = self.console.lock().unwrap();
             if console.len() == CONSOLE_CAPACITY {
@@ -226,6 +281,8 @@ pub async fn start(app: &AppState, id: &str) -> AppResult<()> {
         live.tps = None;
         live.tick_ms = None;
         live.world_id = world.id.clone();
+        live.profile_id = profile.profile.id.clone();
+        live.restart_required = false;
         live.software = Some(profile.profile.software_id);
         live.version = profile.profile.version.clone();
         live.max_players = profile.properties.get("max-players").and_then(|v| v.parse().ok()).unwrap_or(20);
@@ -631,7 +688,8 @@ async fn watch_process(
 }
 
 async fn on_output(app: &AppState, slot: &Arc<Slot>, raw: &str) {
-    let parsed = logparse::parse_line(raw);
+    let raw = logparse::strip_ansi(raw);
+    let parsed = logparse::parse_line(&raw);
     let message = parsed.message.to_owned();
     slot.push(parsed.level, ConsoleSource::Server, message.clone());
     if matches!(parsed.level, LogLevel::Error | LogLevel::Warn) || message.starts_with("\tat ") {
@@ -734,7 +792,18 @@ async fn on_running(app: &AppState, slot: &Arc<Slot>) {
     match connect_rcon(slot).await {
         Ok(()) => {
             apply_access_lists(app, slot).await;
-            tokio::spawn(sample(app.clone(), slot.clone()));
+            let first = {
+                let mut live = slot.live.lock().unwrap();
+                let container = live.container_id.clone();
+                let first = container.is_some() && live.sampling != container;
+                if first {
+                    live.sampling = container;
+                }
+                first
+            };
+            if first {
+                tokio::spawn(sample(app.clone(), slot.clone()));
+            }
         }
         Err(err) => {
             slot.note(LogLevel::Warn, format!("Console commands are unavailable: could not reach RCON ({err})."));
@@ -842,6 +911,7 @@ async fn sample(app: AppState, slot: Arc<Slot>) {
             previous = Some((Instant::now(), stats));
         }
         if tick.is_multiple_of(4) && slot.state() == ServerState::Running {
+            sync_players(&app, &slot).await;
             if let Some(command) = tps_command {
                 if let Ok(reply) = rcon(&slot, command).await {
                     let parsed = if command == "tps" {
@@ -858,7 +928,44 @@ async fn sample(app: AppState, slot: Arc<Slot>) {
             }
         }
         tick = tick.wrapping_add(1);
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        tokio::time::sleep(app.config.sample_interval).await;
+    }
+}
+
+/// Makes the online list match the server's own `list`. Join and leave
+/// lines in the log are the fast path, but plugins rewrite them and a
+/// Lodestone restart misses earlier ones, so this is the source of truth.
+async fn sync_players(app: &AppState, slot: &Arc<Slot>) {
+    let Ok(reply) = rcon(slot, "list").await else { return };
+    let Some(names) = logparse::parse_list(&reply) else { return };
+    let (world_id, joined, left) = {
+        let mut live = slot.live.lock().unwrap();
+        let left: Vec<(String, Instant)> = live
+            .online
+            .iter()
+            .filter(|(name, _)| !names.iter().any(|current| current.eq_ignore_ascii_case(name)))
+            .map(|(name, since)| (name.clone(), *since))
+            .collect();
+        for (name, _) in &left {
+            live.online.remove(name);
+        }
+        let joined: Vec<String> = names
+            .into_iter()
+            .filter(|current| !live.online.keys().any(|name| name.eq_ignore_ascii_case(current)))
+            .collect();
+        for name in &joined {
+            live.online.insert(name.clone(), Instant::now());
+        }
+        (live.world_id.clone(), joined, left)
+    };
+    for name in &joined {
+        let _ = app.store.player_joined(&world_id, name, None).await;
+    }
+    for (name, since) in &left {
+        let _ = app.store.player_left(&world_id, name, since.elapsed().as_secs()).await;
+    }
+    if !joined.is_empty() || !left.is_empty() {
+        app.events.changed(ResourceKind::Instances, Some(slot.id.clone()));
     }
 }
 
@@ -867,6 +974,7 @@ async fn on_exit(app: &AppState, slot: &Arc<Slot>, container_id: &str, code: i64
         let mut live = slot.live.lock().unwrap();
         live.rcon = None;
         live.container_id = None;
+        live.sampling = None;
         live.rcon_addr = None;
         live.started_at = None;
         live.stats = None;
@@ -1118,11 +1226,17 @@ pub async fn reconcile(app: &AppState) -> AppResult<()> {
                     live.rcon_addr = Some(process.rcon_addr);
                     live.rcon_password = record.rcon_password.clone();
                     live.world_id = record.world_id.clone();
+                    live.profile_id = record.profile_id.clone();
                     live.started_at = Some(Utc::now());
                     if let Some(profile) = profile {
                         live.software = Some(profile.profile.software_id);
                         live.version = profile.profile.version.clone();
                     }
+                }
+                for raw in &process.backlog {
+                    let raw = logparse::strip_ansi(raw);
+                    let parsed = logparse::parse_line(&raw);
+                    slot.push(parsed.level, ConsoleSource::Server, parsed.message.to_owned());
                 }
                 slot.note(LogLevel::Info, "Lodestone restarted; re-attached to the running server.");
                 set_state(app, &slot, ServerState::Running);
@@ -1134,6 +1248,7 @@ pub async fn reconcile(app: &AppState) -> AppResult<()> {
                 });
             }
             Ok(None) => {
+                seed_console_from_log(app, &slot).await;
                 let profile = app.store.get_profile(&record.profile_id).await?;
                 if profile.profile.auto_start {
                     if let Err(err) = start(app, &record.id).await {
@@ -1145,4 +1260,25 @@ pub async fn reconcile(app: &AppState) -> AppResult<()> {
         }
     }
     Ok(())
+}
+
+/// A stopped server's last output, from its `logs/latest.log`, so the console
+/// still shows what happened after Lodestone itself restarts.
+async fn seed_console_from_log(app: &AppState, slot: &Slot) {
+    if !slot.console_tail(1).is_empty() {
+        return;
+    }
+    let path = app.paths.instance(&slot.id).join("logs").join("latest.log");
+    let Ok(bytes) = tokio::fs::read(&path).await else { return };
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return;
+    }
+    slot.note(LogLevel::Info, "Output from the server's last run:");
+    for raw in &lines[lines.len().saturating_sub(500)..] {
+        let raw = logparse::strip_ansi(raw);
+        let parsed = logparse::parse_line(&raw);
+        slot.push(parsed.level, ConsoleSource::Server, parsed.message.to_owned());
+    }
 }

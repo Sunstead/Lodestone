@@ -77,6 +77,9 @@ pub struct Config {
     pub stop_timeout: Duration,
     /// Multiplier for the fake runtime's simulated delays (0 = instant).
     pub fake_speed: f64,
+    /// How often a running server's stats are read. Every fourth sample
+    /// also asks the server for its tick rate and who is online.
+    pub sample_interval: Duration,
     /// When set, data paths handed to Docker are rewritten from `data_dir`
     /// to this host path (Lodestone itself running in a container).
     pub host_data_dir: Option<PathBuf>,
@@ -123,6 +126,7 @@ impl Config {
             accept_eula: true,
             stop_timeout: Duration::from_secs(5),
             fake_speed: 0.0,
+            sample_interval: Duration::from_millis(2500),
             host_data_dir: None,
             game_ports: None,
             docker_network: None,

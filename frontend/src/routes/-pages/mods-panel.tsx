@@ -29,6 +29,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@sunstead/ui/component
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@sunstead/ui/components/tooltip';
 import { cn } from '@sunstead/ui/utils';
 import {
+  keys,
   useApplyContent,
   useCheckContentUpdates,
   useContent,
@@ -38,10 +39,18 @@ import {
   usePlanContent,
   useRemoveContent,
   useSetContentEnabled,
-  useUpdateContent,
   useUploadContent,
 } from '#/api/queries';
-import type { ContentEntry, ContentProject, ContentProviderInfo, ContentRef, ContentSource, InstallPlan } from '#/api/types';
+import type {
+  ContentEntry,
+  ContentProject,
+  ContentProviderInfo,
+  ContentRef,
+  ContentSearchResult,
+  ContentSource,
+  InstallPlan,
+  PlanSuggestion,
+} from '#/api/types';
 import { EmptyState, StatStrip } from '#/components/page-parts';
 import { BevelButton } from '#/components/server-hero';
 import { formatBytes, formatNumber, formatRelative } from '#/lib/format';
@@ -58,6 +67,7 @@ import {
   TriangleAlert,
   Upload,
 } from 'lucide-react';
+import { type InfiniteData, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 const SOURCE_LABEL: Record<ContentEntry['provider'], string> = {
@@ -66,6 +76,9 @@ const SOURCE_LABEL: Record<ContentEntry['provider'], string> = {
   curseforge: 'CurseForge',
   upload: 'Uploaded',
 };
+
+/** Identifies a project across sources: `provider:projectId`. */
+const refKey = (ref: { provider: ContentSource; projectId: string }) => `${ref.provider}:${ref.projectId}`;
 
 const LOADER_LABEL: Record<string, string> = { paper: 'Paper', fabric: 'Fabric', forge: 'Forge', neoforge: 'NeoForge' };
 
@@ -121,7 +134,7 @@ function IconAction({
   href?: string;
 }) {
   const button = href ? (
-    <Button variant='ghost' size='icon-sm' aria-label={label} className={className} render={<a href={href} target='_blank' rel='noreferrer' />}>
+    <Button variant='ghost' size='icon-sm' aria-label={label} className={className} nativeButton={false} render={<a href={href} target='_blank' rel='noreferrer' />}>
       {children}
     </Button>
   ) : (
@@ -238,6 +251,7 @@ function InstalledRow({
             <Button
               variant='outline'
               size='sm'
+              nativeButton={false}
               render={<a href={entry.manualDownload} target='_blank' rel='noreferrer' download={entry.filename} />}
             >
               <Download /> Download
@@ -269,11 +283,15 @@ function ResultRow({
   project,
   onInstall,
   onChooseVersion,
+  queued,
+  onToggleQueue,
   busy,
 }: {
   project: ContentProject;
   onInstall: () => void;
   onChooseVersion: () => void;
+  queued: boolean;
+  onToggleQueue: (queued: boolean) => void;
   busy: boolean;
 }) {
   return (
@@ -308,6 +326,19 @@ function ResultRow({
           <Badge variant='outline'>Installed</Badge>
         ) : (
           <>
+            <label
+              className={cn(
+                'flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs font-medium text-muted-foreground select-none hover:bg-foreground/5',
+                queued && 'text-foreground',
+              )}
+            >
+              <Checkbox
+                checked={queued}
+                onCheckedChange={(checked) => onToggleQueue(!!checked)}
+                aria-label={`Add ${project.name} to queue`}
+              />
+              Add to queue
+            </label>
             <Button variant='ghost' size='sm' onClick={onChooseVersion} disabled={busy}>
               Versions
             </Button>
@@ -429,13 +460,17 @@ function PlanDialog({
   profileId: string;
   request: ContentRef[] | null;
   onClose: () => void;
-  onInstalled: () => void;
+  /** Called with what was applied: requested projects and their dependencies. */
+  onInstalled: (installed: ContentRef[]) => void;
 }) {
   const planner = usePlanContent(profileId);
   const apply = useApplyContent(profileId);
-  const [extras, setExtras] = useState<string[]>([]);
+  // Ticked suggestions, kept whole: once ticked they leave `plan.optional`
+  // (they're part of `plan.install`), but stay listed so they can be unticked.
+  const [extras, setExtras] = useState<PlanSuggestion[]>([]);
   const [plan, setPlan] = useState<InstallPlan | null>(null);
   const requestKey = JSON.stringify(request);
+  const extrasKey = extras.map(refKey).join(',');
 
   useEffect(() => {
     setExtras([]);
@@ -445,21 +480,35 @@ function PlanDialog({
 
   useEffect(() => {
     if (!request) return;
-    const source = request[0]?.provider ?? 'modrinth';
-    const items: ContentRef[] = [...request, ...extras.map((projectId) => ({ provider: source, projectId }))];
+    const items: ContentRef[] = [
+      ...request,
+      ...extras.map((extra) => ({ provider: extra.provider, projectId: extra.projectId })),
+    ];
     planner.mutate(items, { onSuccess: setPlan });
-  }, [requestKey, extras.join(',')]);
+  }, [requestKey, extrasKey]);
 
-  const blocked = !plan || plan.conflicts.length > 0 || plan.install.length === 0;
+  // While re-planning (e.g. an extra was just ticked) the shown plan is stale.
+  const blocked = !plan || planner.isPending || plan.conflicts.length > 0 || plan.install.length === 0;
   const total = plan?.install.reduce((sum, item) => sum + item.sizeBytes, 0) ?? 0;
-  const title = plan?.install.find((item) => !item.requiredBy)?.name ?? 'Install';
+  const count = request?.length ?? 0;
+  const requested = plan?.install.filter((item) => !item.requiredBy) ?? [];
+  const updating = requested.length > 0 && requested.every((item) => item.replaces);
+  const verb = updating ? 'Update' : 'Install';
+  const title =
+    count > 1
+      ? `${verb} ${count} projects`
+      : `${plan?.install.some((item) => item.replaces) && plan.install.length === 1 ? 'Update' : 'Install'} ${requested[0]?.name ?? ''}`.trim();
   const error = planner.error ?? apply.error;
+  const options = [
+    ...(plan?.optional ?? []),
+    ...extras.filter((extra) => !plan?.optional.some((o) => refKey(o) === refKey(extra))),
+  ];
 
   return (
     <Dialog open={!!request} onOpenChange={(open) => !open && !apply.isPending && onClose()}>
       <DialogContent className='sm:max-w-lg'>
         <DialogHeader>
-          <DialogTitle>{plan?.install.some((item) => item.replaces) && plan.install.length === 1 ? `Update ${title}` : `Install ${title}`}</DialogTitle>
+          <DialogTitle>{title}</DialogTitle>
           <DialogDescription>
             Files are checked against the hashes their source publishes. Servers using this configuration pick them up on
             their next start.
@@ -517,25 +566,29 @@ function PlanDialog({
             <p className='text-sm text-muted-foreground'>That's already installed at this version. Nothing to do.</p>
           ) : null}
 
-          {plan && (plan.optional.length > 0 || extras.length > 0) ? (
+          {plan && options.length > 0 ? (
             <div className='space-y-2'>
               <p className='text-sm font-medium'>Optional extras</p>
-              {[...plan.optional.map((o) => ({ id: o.projectId, name: o.name, by: o.suggestedBy }))].map((option) => (
-                <label key={option.id} className='flex items-center gap-2 text-sm'>
-                  <Checkbox
-                    checked={extras.includes(option.id)}
-                    onCheckedChange={(checked) =>
-                      setExtras((previous) => (checked ? [...previous, option.id] : previous.filter((id) => id !== option.id)))
-                    }
-                  />
-                  <span>
-                    {option.name} <span className='text-muted-foreground'>· works with {option.by}</span>
-                  </span>
-                </label>
-              ))}
-              {extras.length > 0 && plan.optional.length === 0 ? (
-                <p className='text-xs text-muted-foreground'>Selected extras are part of the list above.</p>
-              ) : null}
+              {options.map((option) => {
+                const key = refKey(option);
+                const checked = extras.some((extra) => refKey(extra) === key);
+                return (
+                  <label key={key} className='flex items-center gap-2 text-sm'>
+                    <Checkbox
+                      checked={checked}
+                      disabled={apply.isPending}
+                      onCheckedChange={(value) =>
+                        setExtras((previous) =>
+                          value ? [...previous, option] : previous.filter((extra) => refKey(extra) !== key),
+                        )
+                      }
+                    />
+                    <span>
+                      {option.name} <span className='text-muted-foreground'>· works with {option.suggestedBy}</span>
+                    </span>
+                  </label>
+                );
+              })}
             </div>
           ) : null}
 
@@ -563,16 +616,18 @@ function PlanDialog({
           <BevelButton
             className='px-4 py-4 text-sm'
             disabled={blocked || apply.isPending}
-            onClick={() =>
-              plan &&
-              apply.mutate(
-                plan.install.map((item) => ({ provider: item.provider, projectId: item.projectId, versionId: item.versionId })),
-                { onSuccess: onInstalled },
-              )
-            }
+            onClick={() => {
+              if (!plan) return;
+              const items = plan.install.map((item) => ({
+                provider: item.provider,
+                projectId: item.projectId,
+                versionId: item.versionId,
+              }));
+              apply.mutate(items, { onSuccess: () => onInstalled(items) });
+            }}
           >
-            {apply.isPending ? <Loader2 className='animate-spin' /> : null}
-            {plan && plan.install.length > 1 ? `Install ${plan.install.length} · ${formatBytes(total, 1)}` : 'Install'}
+            {apply.isPending || (plan && planner.isPending) ? <Loader2 className='animate-spin' /> : null}
+            {plan && plan.install.length > 1 ? `${verb} ${plan.install.length} · ${formatBytes(total, 1)}` : verb}
           </BevelButton>
         </DialogFooter>
       </DialogContent>
@@ -587,12 +642,13 @@ export function ModsPanel({ profileId }: { profileId: string }) {
   const query = useContent(profileId);
   const toggle = useSetContentEnabled(profileId);
   const remove = useRemoveContent(profileId);
-  const update = useUpdateContent(profileId);
   const check = useCheckContentUpdates(profileId);
   const upload = useUploadContent(profileId);
   const provideFile = useProvideContentFile(profileId);
+  const queryClient = useQueryClient();
   const fileInput = useRef<HTMLInputElement>(null);
-  const [source, setSource] = useState<ContentSource>('modrinth');
+  // Null until the user picks one: then the first available source is used.
+  const [sourceChoice, setSource] = useState<ContentSource | null>(null);
 
   const [tab, setTab] = useState('installed');
   const [filter, setFilter] = useState('');
@@ -601,6 +657,11 @@ export function ModsPanel({ profileId }: { profileId: string }) {
   const [planFor, setPlanFor] = useState<ContentRef[] | null>(null);
   const [versionsFor, setVersionsFor] = useState<ContentProject | null>(null);
   const [removing, setRemoving] = useState<ContentEntry | null>(null);
+  // Projects picked for one batched install; kept across searches and sources.
+  const [queue, setQueue] = useState<ContentRef[]>([]);
+  // Entries with a change in flight, so only their rows are disabled.
+  const [busyEntries, setBusyEntries] = useState<ReadonlySet<string>>(() => new Set());
+  const [actionError, setActionError] = useState<Error | null>(null);
 
   const index = query.data;
   const entries = index?.entries ?? [];
@@ -608,13 +669,65 @@ export function ModsPanel({ profileId }: { profileId: string }) {
   const noun = isPlugins ? 'plugins' : 'mods';
   const target = index ? `${LOADER_LABEL[index.loaders[0]] ?? index.loaders[0] ?? ''} ${index.gameVersion}` : '';
   const updates = entries.filter((entry) => entry.update);
-  const pending = toggle.isPending || remove.isPending || update.isPending || upload.isPending || provideFile.isPending;
-  const mutationError =
-    toggle.error ?? remove.error ?? update.error ?? upload.error ?? check.error ?? provideFile.error;
   const waitingForFiles = entries.filter((entry) => entry.manualDownload);
   const sources = index?.providers ?? [];
+  const source: ContentSource =
+    sourceChoice ?? sources.find((p) => p.available)?.id ?? sources[0]?.id ?? 'modrinth';
   const sourceInfo = sources.find((p) => p.id === source);
   const sourceLabel = sourceInfo?.label ?? 'Modrinth';
+  const queued = useMemo(() => new Set(queue.map(refKey)), [queue]);
+
+  const changeTab = (value: string) => {
+    setTab(value);
+    setActionError(null);
+  };
+
+  /** Runs a change, marking `entry`'s row busy until it settles and showing any error. */
+  const run = (entry: string | null, action: () => Promise<unknown>) => {
+    if (entry) setBusyEntries((previous) => new Set(previous).add(entry));
+    setActionError(null);
+    action()
+      .catch((error: unknown) => setActionError(error instanceof Error ? error : new Error(String(error))))
+      .finally(() => {
+        if (!entry) return;
+        setBusyEntries((previous) => {
+          const next = new Set(previous);
+          next.delete(entry);
+          return next;
+        });
+      });
+  };
+
+  const toggleQueued = (project: ContentProject, add: boolean) => {
+    const ref: ContentRef = { provider: project.provider, projectId: project.id };
+    setQueue((previous) =>
+      add
+        ? previous.some((item) => refKey(item) === refKey(ref))
+          ? previous
+          : [...previous, ref]
+        : previous.filter((item) => refKey(item) !== refKey(ref)),
+    );
+  };
+
+  /** Marks just-installed projects in every cached search page, ahead of the refetch. */
+  const markInstalled = (installed: ContentRef[]) => {
+    const done = new Set(installed.map(refKey));
+    queryClient.setQueriesData<InfiniteData<ContentSearchResult>>(
+      { queryKey: [...keys.profileContent(profileId), 'search'] },
+      (data) =>
+        data && {
+          ...data,
+          pages: data.pages.map((page) => ({
+            ...page,
+            hits: page.hits.map((hit) =>
+              !hit.installed && done.has(refKey({ provider: hit.provider, projectId: hit.id }))
+                ? { ...hit, installed: true }
+                : hit,
+            ),
+          })),
+        },
+    );
+  };
 
   const debounced = useDebounced(search.trim(), 300);
   const results = useContentSearch(
@@ -670,7 +783,7 @@ export function ModsPanel({ profileId }: { profileId: string }) {
           ]}
         />
 
-        <Tabs value={tab} onValueChange={setTab}>
+        <Tabs value={tab} onValueChange={changeTab}>
           <div className='flex flex-wrap items-center gap-2'>
             <TabsList>
               <TabsTrigger value='installed'>Installed ({entries.length})</TabsTrigger>
@@ -683,15 +796,22 @@ export function ModsPanel({ profileId }: { profileId: string }) {
                     <Button
                       variant='outline'
                       size='sm'
-                      disabled={pending}
-                      onClick={async () => {
-                        for (const entry of updates) await update.mutateAsync(entry.id).catch(() => undefined);
-                      }}
+                      disabled={!!planFor}
+                      onClick={() =>
+                        // One plan for everything: shared dependencies resolve once.
+                        setPlanFor(
+                          updates.flatMap((entry) =>
+                            entry.projectId && entry.update
+                              ? [{ provider: entry.provider, projectId: entry.projectId, versionId: entry.update.versionId }]
+                              : [],
+                          ),
+                        )
+                      }
                     >
                       <ArrowUpCircle /> Update all ({updates.length})
                     </Button>
                   ) : null}
-                  <Button variant='outline' size='sm' disabled={check.isPending} onClick={() => check.mutate()}>
+                  <Button variant='outline' size='sm' disabled={check.isPending} onClick={() => run(null, () => check.mutateAsync())}>
                     <RefreshCw className={check.isPending ? 'animate-spin' : undefined} /> Check for updates
                   </Button>
                   <Button variant='outline' size='sm' disabled={upload.isPending} onClick={() => fileInput.current?.click()}>
@@ -704,7 +824,7 @@ export function ModsPanel({ profileId }: { profileId: string }) {
                     hidden
                     onChange={(event) => {
                       const file = event.target.files?.[0];
-                      if (file) upload.mutate(file);
+                      if (file) run(null, () => upload.mutateAsync(file));
                       event.target.value = '';
                     }}
                   />
@@ -713,7 +833,7 @@ export function ModsPanel({ profileId }: { profileId: string }) {
             </div>
           </div>
 
-          {mutationError ? <p className='mt-3 text-sm text-destructive'>{mutationError.message}</p> : null}
+          {actionError ? <p className='mt-3 text-sm text-destructive'>{actionError.message}</p> : null}
           {waitingForFiles.length > 0 && tab === 'installed' ? (
             <p className='mt-3 text-sm text-amber-500'>
               {waitingForFiles.map((e) => e.name).join(', ')} {waitingForFiles.length === 1 ? 'needs' : 'need'} downloading by
@@ -747,7 +867,7 @@ export function ModsPanel({ profileId }: { profileId: string }) {
                     }
                   >
                     {entries.length === 0 ? (
-                      <Button variant='outline' size='sm' onClick={() => setTab('browse')}>
+                      <Button variant='outline' size='sm' onClick={() => changeTab('browse')}>
                         <Search /> Browse
                       </Button>
                     ) : null}
@@ -760,15 +880,17 @@ export function ModsPanel({ profileId }: { profileId: string }) {
                       key={entry.id}
                       entry={entry}
                       target={target}
-                      pending={pending}
-                      onToggle={(enabled) => toggle.mutate({ entry: entry.id, enabled })}
+                      pending={busyEntries.has(entry.id)}
+                      onToggle={(enabled) => run(entry.id, () => toggle.mutateAsync({ entry: entry.id, enabled }))}
                       onUpdate={() =>
                         entry.projectId &&
                         entry.update &&
                         setPlanFor([{ provider: entry.provider, projectId: entry.projectId, versionId: entry.update.versionId }])
                       }
-                      onRemove={() => (entry.requiredBy.length ? setRemoving(entry) : remove.mutate(entry.id))}
-                      onProvideFile={(file) => provideFile.mutate({ entry: entry.id, file })}
+                      onRemove={() =>
+                        entry.requiredBy.length ? setRemoving(entry) : run(entry.id, () => remove.mutateAsync(entry.id))
+                      }
+                      onProvideFile={(file) => run(entry.id, () => provideFile.mutateAsync({ entry: entry.id, file }))}
                     />
                   ))}
                 </div>
@@ -830,7 +952,11 @@ export function ModsPanel({ profileId }: { profileId: string }) {
                   <EmptyState
                     icon={Search}
                     title='Nothing found'
-                    description={`No ${noun} matching "${debounced}" are built for ${target}.`}
+                    description={
+                      debounced
+                        ? `No ${noun} matching "${debounced}" are built for ${target}.`
+                        : `${sourceLabel} has no ${noun} built for ${target}.`
+                    }
                   />
                 </CardContent>
               ) : (
@@ -840,6 +966,8 @@ export function ModsPanel({ profileId }: { profileId: string }) {
                       key={project.id}
                       project={project}
                       busy={!!planFor}
+                      queued={queued.has(refKey({ provider: project.provider, projectId: project.id }))}
+                      onToggleQueue={(add) => toggleQueued(project, add)}
                       onInstall={() => setPlanFor([{ provider: project.provider, projectId: project.id }])}
                       onChooseVersion={() => setVersionsFor(project)}
                     />
@@ -860,6 +988,20 @@ export function ModsPanel({ profileId }: { profileId: string }) {
             </div>
             </>
             )}
+            {queue.length > 0 ? (
+              <div className='sticky bottom-3 z-10 flex flex-wrap items-center gap-3 rounded-md border bg-background/95 px-4 py-2.5 shadow-lg backdrop-blur'>
+                <span className='text-sm font-medium tabular-nums'>{queue.length} queued</span>
+                <span aria-hidden='true' className='text-muted-foreground'>
+                  ·
+                </span>
+                <Button variant='ghost' size='sm' className='hover:bg-foreground/5' disabled={!!planFor} onClick={() => setQueue([])}>
+                  Clear
+                </Button>
+                <BevelButton className='ml-auto px-3 py-3.5 text-xs' disabled={!!planFor} onClick={() => setPlanFor(queue)}>
+                  <Download /> Review &amp; install
+                </BevelButton>
+              </div>
+            ) : null}
           </TabsContent>
         </Tabs>
 
@@ -877,9 +1019,13 @@ export function ModsPanel({ profileId }: { profileId: string }) {
           profileId={profileId}
           request={planFor}
           onClose={() => setPlanFor(null)}
-          onInstalled={() => {
+          onInstalled={(installed) => {
+            // Stay where the user was. Whatever was asked for, and anything
+            // installed along with it, leaves the queue.
+            const done = new Set([...(planFor ?? []), ...installed].map(refKey));
+            setQueue((previous) => previous.filter((item) => !done.has(refKey(item))));
+            markInstalled(installed);
             setPlanFor(null);
-            setTab('installed');
           }}
         />
         <AlertDialog open={!!removing} onOpenChange={(open) => !open && setRemoving(null)}>
@@ -899,7 +1045,10 @@ export function ModsPanel({ profileId }: { profileId: string }) {
                     tone='danger'
                     className='px-4 py-4 text-sm'
                     onClick={() => {
-                      if (removing) remove.mutate(removing.id);
+                      if (removing) {
+                        const id = removing.id;
+                        run(id, () => remove.mutateAsync(id));
+                      }
                       setRemoving(null);
                     }}
                   />

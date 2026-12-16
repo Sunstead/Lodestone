@@ -80,7 +80,9 @@ async fn target_of(app: &AppState, profile_id: &str) -> AppResult<Target> {
     Target::for_profile(&app.store.get_profile(profile_id).await?.profile)
 }
 
+/// The lockfile changed: servers pick that up when they next start.
 fn changed(app: &AppState, profile_id: &str) {
+    crate::supervisor::config_changed(app, crate::supervisor::ConfigScope::Profile(profile_id));
     app.events.changed(ResourceKind::Profiles, Some(profile_id.to_owned()));
 }
 
@@ -271,7 +273,8 @@ pub async fn check_updates(app: &AppState, profile_id: &str) -> AppResult<Conten
         }
     }
     app.store.put_value(&checked_key(profile_id), &now_iso()).await?;
-    changed(app, profile_id);
+    // Only what's available changed, not what's installed.
+    app.events.changed(ResourceKind::Profiles, Some(profile_id.to_owned()));
     drop(_guard);
     index(app, profile_id).await
 }
